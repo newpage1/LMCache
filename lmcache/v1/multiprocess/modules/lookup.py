@@ -5,6 +5,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
+import queue
 import threading
 import time
 
@@ -23,7 +24,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
@@ -55,6 +56,10 @@ _LOOKUP_QUERY_WORKERS = 4
 # Sleep between two ``query_lookup_and_lock_result`` polls in the query-only
 # path; each poll is a cheap completed-task check on the adapter.
 _LOOKUP_QUERY_POLL_SECONDS = 0.01
+# Sleep between two polls of an abandoned (timed-out or cancelled) L2 probe.
+# Slower than the probe poll: the drain thread is off the request path and
+# only waits for the adapter's own task to finish.
+_LOOKUP_DRAIN_POLL_SECONDS = 0.05
 
 
 def _empty_query_result(num_rows: int, num_cols: int) -> PrefetchResult:
@@ -237,6 +242,17 @@ class LookupModule(DiscoverableModule):
         )
         self._prefetch_jobs: dict[str, _PrefetchJob] = {}
         self._prefetch_job_lock = threading.Lock()
+        # Drain bookkeeping for L2 probes abandoned on deadline or cancel.
+        # The drain thread is the only poller of an abandoned task id
+        # (``query_lookup_and_lock_result`` returns a task's bitmap exactly
+        # once), so it can still unlock the pins that task takes when it
+        # finally completes.  Created lazily: on-mode lookups never abandon
+        # a probe, so they keep the baseline's thread footprint.
+        self._drain_queue: queue.Queue[
+            tuple[L2AdapterInterface, L2TaskId, list[ObjectKey], str] | None
+        ] = queue.Queue()
+        self._drain_lock = threading.Lock()
+        self._drain_thread: threading.Thread | None = None
         self._setup_metrics()
 
     @property
@@ -261,10 +277,18 @@ class LookupModule(DiscoverableModule):
         each probe releases its transient locks in its own ``finally``, and
         waiting would only delay server shutdown.  Queued probes that never
         run leave their jobs unresolved, which is fine while the server is
-        going away.
+        going away.  Probe tasks already handed to the drain thread stay
+        there: their adapter may still complete them, and the drain thread
+        keeps polling while the adapter lives.
         """
         if self._query_executor is not None:
             self._query_executor.shutdown(wait=False, cancel_futures=True)
+        with self._drain_lock:
+            thread = self._drain_thread
+            if thread is not None:
+                self._drain_queue.put(None)
+        if thread is not None:
+            thread.join(timeout=2.0)
 
     # -----------------------------------------------------------------
     # Handlers
@@ -381,12 +405,14 @@ class LookupModule(DiscoverableModule):
                 request_configs=key.request_configs,
             )
         )
-        session.begin_lookup(
+        stale_deferred_owners = session.begin_lookup(
             key,
             tuple(attn_desc.num_chunks_in_sw),
             lookup_prefetch_enabled=self._lookup_prefetch,
             policy_allowed=policy_allowed,
         )
+        if stale_deferred_owners:
+            self._release_stale_deferred_loads(stale_deferred_owners)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
             model_name, world_size
@@ -958,7 +984,7 @@ class LookupModule(DiscoverableModule):
         num_rows = len(spec.key_groups)
         num_cols = spec.group_size
         try:
-            l1_found, l2_found = self._probe_storages(spec, state)
+            l1_found, l2_found = self._probe_storages(spec, state, request_id)
             result = self._scatter_query_result(l1_found, l2_found, num_rows, num_cols)
         except Exception:
             logger.exception(
@@ -970,7 +996,10 @@ class LookupModule(DiscoverableModule):
         state.done.set()
 
     def _probe_storages(
-        self, spec: PrefetchTaskSpec, state: _LookupQueryState
+        self,
+        spec: PrefetchTaskSpec,
+        state: _LookupQueryState,
+        request_id: str,
     ) -> tuple[Bitmap, Bitmap]:
         """Probe L1 managers and L2 adapters for ``spec``'s keys.
 
@@ -978,15 +1007,18 @@ class LookupModule(DiscoverableModule):
         the same key set in a ``finally``, and each adapter's L2 lookup
         locks are unlocked as soon as its bitmap returns (also in a
         ``finally``, so a probe failure between pinning and unlocking
-        cannot leak pins past the lease TTL).  Memory-tag filters are not
-        applied because ``lookup()`` always submits tag-less specs (every
-        manager and active adapter participates), exactly as the on-mode
-        submit does today.
+        cannot leak pins).  A probe that times out or is cancelled is handed
+        to the drain thread instead: its task may still complete and pin
+        keys, and only its own bitmap names them (see
+        ``_drain_lookup_task``).  Memory-tag filters are not applied because
+        ``lookup()`` always submits tag-less specs (every manager and active
+        adapter participates), exactly as the on-mode submit does today.
 
         Args:
             spec: The lookup task spec.
             state: The query's state; its cancel event aborts in-flight
                 L2 probes (each treated as an all-miss).
+            request_id: The request, for logging.
 
         Returns:
             ``(l1_found, l2_found)`` flat bitmaps indexed in flattened
@@ -1019,7 +1051,13 @@ class LookupModule(DiscoverableModule):
                     flattened, spec.group_layout_descs
                 )
                 result_bitmap = self._await_lookup_result(adapter, task_id, state)
-                if result_bitmap is not None:
+                if result_bitmap is None:
+                    # The adapter may still be running the task and pin the
+                    # hits when it completes.  Hand the task id to the drain
+                    # thread, which becomes its only poller: a second poller
+                    # could miss the single-shot bitmap and leak the pins.
+                    self._abandon_lookup_task(adapter, task_id, flattened, request_id)
+                else:
                     for i, key in enumerate(flattened):
                         if result_bitmap.test(i):
                             pinned_keys.append(key)
@@ -1027,16 +1065,15 @@ class LookupModule(DiscoverableModule):
                                 l2_found.set(i)
             finally:
                 # Unlock whatever this probe pinned, even when the bitmap
-                # arrived and then something failed before returning:
-                # a pin left behind blocks L2 eviction until the lease
-                # TTL, which is a backstop, not the release path.
+                # arrived and then something failed before returning: a pin
+                # left behind blocks L2 eviction until the adapter closes.
                 if pinned_keys:
                     try:
                         adapter.submit_unlock(pinned_keys)
                     except Exception:
                         logger.error(
                             "L2 probe unlock failed for %d pinned keys; "
-                            "the adapter's lease TTL is the backstop",
+                            "they stay pinned until the adapter closes",
                             len(pinned_keys),
                         )
 
@@ -1045,7 +1082,7 @@ class LookupModule(DiscoverableModule):
     def _await_lookup_result(
         self,
         adapter: L2AdapterInterface,
-        task_id: int,
+        task_id: L2TaskId,
         state: _LookupQueryState,
     ) -> Bitmap | None:
         """Wait for one L2 lookup task under the query deadline.
@@ -1059,7 +1096,8 @@ class LookupModule(DiscoverableModule):
             The task's result bitmap, or ``None`` when the query deadline
             passed or the lookup was cancelled (both are treated as an
             all-miss for this adapter, and the worker thread returns to
-            the pool).
+            the pool).  The caller then abandons the task to the drain
+            thread, which unlocks whatever the task pins when it completes.
         """
         deadline = time.monotonic() + self._lookup_query_timeout_seconds
         while True:
@@ -1082,6 +1120,124 @@ class LookupModule(DiscoverableModule):
                 )
                 return None
             time.sleep(_LOOKUP_QUERY_POLL_SECONDS)
+
+    def _abandon_lookup_task(
+        self,
+        adapter: L2AdapterInterface,
+        task_id: L2TaskId,
+        flattened: list[ObjectKey],
+        request_id: str,
+    ) -> None:
+        """Hand an abandoned L2 probe to the drain thread.
+
+        ``query_lookup_and_lock_result`` returns a task's bitmap exactly
+        once, so after this call the drain thread is that task's only
+        poller and the probe must never query it again.
+
+        Args:
+            adapter: The adapter the task was submitted to.
+            task_id: The abandoned task's id.
+            flattened: The probe's keys, indexed like the task's bitmap.
+            request_id: The request, for logging.
+        """
+        with self._drain_lock:
+            if self._drain_thread is None:
+                self._drain_thread = threading.Thread(
+                    target=self._drain_loop,
+                    name="lookup-probe-drain",
+                    daemon=True,
+                )
+                self._drain_thread.start()
+        self._drain_queue.put((adapter, task_id, list(flattened), request_id))
+
+    def _drain_loop(self) -> None:
+        """Drain abandoned L2 probes until the module closes."""
+        while True:
+            item = self._drain_queue.get()
+            if item is None:
+                return
+            adapter, task_id, flattened, request_id = item
+            self._drain_lookup_task(adapter, task_id, flattened, request_id)
+
+    def _drain_lookup_task(
+        self,
+        adapter: L2AdapterInterface,
+        task_id: L2TaskId,
+        flattened: list[ObjectKey],
+        request_id: str,
+    ) -> None:
+        """Unlock the pins of one abandoned L2 probe once it completes.
+
+        The probe already reported its miss, so this only bounds how long
+        the drain thread waits: a task that never completes leaves pins
+        nothing here can name, and the adapter's own close is the last
+        resort.
+
+        Args:
+            adapter: The adapter the task was submitted to.
+            task_id: The abandoned task's id.
+            flattened: The probe's keys, indexed like the task's bitmap.
+            request_id: The request, for logging.
+        """
+        deadline = time.monotonic() + 2 * self._lookup_query_timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                result = adapter.query_lookup_and_lock_result(task_id)
+            except Exception:
+                logger.exception(
+                    "Polling the abandoned L2 probe (request %s, task %d) "
+                    "failed; its pins can no longer be unlocked",
+                    request_id,
+                    task_id,
+                )
+                return
+            if result is None:
+                time.sleep(_LOOKUP_DRAIN_POLL_SECONDS)
+                continue
+            pinned = [key for i, key in enumerate(flattened) if result.test(i)]
+            if pinned:
+                try:
+                    adapter.submit_unlock(pinned)
+                except Exception:
+                    logger.exception(
+                        "Unlocking the %d pinned keys of an abandoned L2 "
+                        "probe (request %s, task %d) failed",
+                        len(pinned),
+                        request_id,
+                        task_id,
+                    )
+            return
+        logger.error(
+            "Abandoned L2 probe (request %s, task %d) never completed within "
+            "%.1fs; its pins stay until the adapter closes",
+            request_id,
+            task_id,
+            2 * self._lookup_query_timeout_seconds,
+        )
+
+    def _release_stale_deferred_loads(
+        self, owner_maps: list[dict[ObjectKey, int]]
+    ) -> None:
+        """Release deferred-load read locks a retried LOOKUP superseded.
+
+        The RETRIEVE that would have claimed these owners will never run:
+        the new lookup replaced the identity the claim is keyed on, so
+        these locks have no other release path.
+
+        Args:
+            owner_maps: Owner maps returned by ``session.begin_lookup``.
+        """
+        for owners in owner_maps:
+            try:
+                self._ctx.storage_manager.finish_read_prefetched(
+                    list(owners), read_locks=1, l1_owners=owners
+                )
+            except Exception:
+                logger.exception(
+                    "Releasing the %d owners of a superseded deferred load "
+                    "failed",
+                    len(owners),
+                )
 
     def _scatter_query_result(
         self,

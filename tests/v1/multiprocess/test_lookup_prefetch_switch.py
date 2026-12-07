@@ -22,6 +22,7 @@ import argparse
 import logging
 import math
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -413,11 +414,18 @@ def test_probe_unlock_failure_is_logged_not_raised(
     adapter.submit_unlock.side_effect = RuntimeError("unlock down")
     ctx.storage_manager.set_l2_adapters([(MagicMock(), adapter)])
 
+    # lmcache module loggers set propagate=False (see
+    # lmcache/logging.py), so pytest's root-level caplog handler never sees
+    # them; attach its handler to this module's logger directly.
+    lookup_logger = logging.getLogger("lmcache.v1.multiprocess.modules.lookup")
+    lookup_logger.addHandler(caplog.handler)
     module = LookupModule(ctx, lookup_prefetch=False)
-    with caplog.at_level(logging.ERROR, logger="lmcache"):
+    try:
         module.lookup(_make_key(4), 1)
         assert module.wait_prefetch_status("r", 5) == 1
-    module.close()
+    finally:
+        module.close()
+        lookup_logger.removeHandler(caplog.handler)
 
     assert "L2 probe unlock failed" in caplog.text
 
@@ -1264,3 +1272,194 @@ def test_off_mode_probe_reports_real_l1_and_l2_hits(
         storage.close()
         if module is not None:
             module.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Abandoned probes, superseded deferred loads, and strategy capability
+# ---------------------------------------------------------------------------
+
+
+class _LateLookupAdapter:
+    """L2 adapter whose lookup result lands only after the probe deadline.
+
+    While ``blocked`` is set, ``query_lookup_and_lock_result`` behaves like
+    an adapter still running the task (``None``).  The test clears the flag
+    after the probe timed out, so only the drain thread -- the abandoned
+    task's single poller -- can consume the bitmap and unlock the pins.
+    """
+
+    def __init__(self, n_chunks: int, hit_index: int) -> None:
+        self._bitmap = _bitmap(n_chunks, hit_index)
+        self.blocked = threading.Event()
+        self.blocked.set()
+        self.keys: list[object] = []
+        self.unlocked: list[list[object]] = []
+        self.unlock_event = threading.Event()
+
+    def submit_lookup_and_lock_task(self, keys: list[object], descs: object) -> int:
+        self.keys = list(keys)
+        return 99
+
+    def query_lookup_and_lock_result(self, task_id: int) -> Bitmap | None:
+        return None if self.blocked.is_set() else self._bitmap
+
+    def submit_unlock(self, keys: list[object]) -> None:
+        self.unlocked.append(list(keys))
+        self.unlock_event.set()
+
+
+def test_timed_out_probe_drains_late_pins_and_unlocks() -> None:
+    """A probe that misses its deadline still unlocks the task's late pins."""
+    ctx = _lookup_ctx(4)
+    ctx.storage_manager.set_l1_managers([])
+    adapter = _LateLookupAdapter(4, 2)
+    ctx.storage_manager.set_l2_adapters([(MagicMock(), adapter)])
+
+    module = LookupModule(ctx, lookup_prefetch=False, lookup_query_timeout_seconds=0.2)
+    try:
+        module.lookup(_make_key(4), 1)
+        # The deadline passes first: the lookup reports an all-miss.
+        assert module.wait_prefetch_status("r", 5) == 0
+        # The abandoned task then completes; the drain thread is its only
+        # poller, and it unlocks exactly the key the bitmap reports as hit.
+        adapter.blocked.clear()
+        assert adapter.unlock_event.wait(timeout=5)
+        # Exactly one unlock, exactly the key the bitmap reported as hit.
+        assert adapter.unlocked == [[adapter.keys[2]]]
+    finally:
+        module.close()
+
+    # The drain returned its worker: a later lookup still resolves.
+    ctx2 = _lookup_ctx(4)
+    ctx2.storage_manager.set_l1_managers([])
+    quiet = MagicMock()
+    quiet.submit_lookup_and_lock_task.return_value = 100
+    # A prefix hit: the reported hit count folds contiguous chunks.
+    quiet.query_lookup_and_lock_result.return_value = _bitmap(4, 0)
+    ctx2.storage_manager.set_l2_adapters([(MagicMock(), quiet)])
+    module2 = LookupModule(ctx2, lookup_prefetch=False, lookup_query_timeout_seconds=1.0)
+    try:
+        module2.lookup(_make_key_for("r3"), 1)
+        assert module2.wait_prefetch_status("r3", 5) == 1
+    finally:
+        module2.close()
+
+
+def test_begin_lookup_releases_superseded_deferred_owners() -> None:
+    """A retried LOOKUP releases the deferred locks its RETRIEVE never claims."""
+    session = _session_with_off_lookup()
+    key = _worker_key()
+    generation = session.authorize_deferred_load(key)
+    assert generation is not None
+    assert session.adopt_deferred_load_owners(7, key, {"g0c0": 0}, generation)
+
+    ctx = _lookup_ctx(4)
+    ctx.session_manager.get_or_create.return_value = session
+    module = LookupModule(ctx, lookup_prefetch=False)
+    try:
+        module.lookup(_make_key(4), 1)
+        ctx.storage_manager.finish_read_prefetched.assert_called_once()
+        args, kwargs = ctx.storage_manager.finish_read_prefetched.call_args
+        assert args[0] == ["g0c0"]
+        assert kwargs == {"read_locks": 1, "l1_owners": {"g0c0": 0}}
+        # The superseded claim went away with the replaced lookup identity.
+        assert session.claim_deferred_load_owners(7, key) is None
+    finally:
+        module.close()
+
+
+def test_session_authorize_rejects_retrieve_beyond_lookup_range() -> None:
+    """A RETRIEVE that starts before the lookup range is not authorized."""
+    session = Session(request_id="r", hasher=TokenHasher())
+    session.begin_lookup(
+        replace(_make_key(4), start=16),
+        (-1,),
+        lookup_prefetch_enabled=False,
+    )
+    beyond = replace(_worker_key(4), start=0, end=4 * CHUNK_SIZE)
+    assert session.authorize_deferred_load(beyond) is None
+
+    ctx = _loader_ctx(session)
+    loader = DeferredRetrieveLoader(ctx, 0.2)
+    assert loader.load(7, beyond, [0], [["g0c0"]], [-1], {0: MagicMock()}) is None
+    ctx.storage_manager.submit_prefetch_task.assert_not_called()
+
+
+def test_session_authorize_accepts_retrieve_inside_lookup_range() -> None:
+    """A RETRIEVE inside the lookup range is authorized and adopts owners."""
+    session = _session_with_off_lookup()
+    inside = replace(_worker_key(4), start=16, end=4 * CHUNK_SIZE)
+    generation = session.authorize_deferred_load(inside)
+    assert generation is not None
+    assert session.adopt_deferred_load_owners(7, inside, {"g0c0": 0}, generation)
+    assert session.claim_deferred_load_owners(7, inside) == {"g0c0": 0}
+
+
+class _LegacyStrategy:
+    """A strategy that predates the ``released_keys`` accumulator."""
+
+    def prepare_retrieve(
+        self,
+        key: object,
+        instance_id: int,
+        resolve_obj_keys: object,
+        group_keys: object = None,
+        group_first_chunk: object = (),
+    ) -> PrepareRetrieveResponse:
+        return PrepareRetrieveResponse(success=True, data=b"", context={})
+
+
+def _engine_module_for(
+    strategy: object, lookup_prefetch: bool
+) -> tuple[EngineDrivenTransferModule, MagicMock]:
+    module = EngineDrivenTransferModule.__new__(EngineDrivenTransferModule)
+    module._lookup_prefetch = lookup_prefetch
+    module._deferred_loader = MagicMock()
+    module._deferred_loader.load.return_value = {"g0c0": 0}
+    module._start_transfer = MagicMock()
+    ctx = MagicMock()
+    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
+    module._ctx = ctx
+    entry = SimpleNamespace(
+        model_name="m",
+        world_size=1,
+        metadata=SimpleNamespace(group_windows=(-1,)),
+    )
+    module._resolve_for_transfer = MagicMock(return_value=(entry, strategy))
+    module._group_keys_for = MagicMock(return_value=[["g0c0"]])
+    return module, ctx
+
+
+def test_released_keys_capability_probe() -> None:
+    """The probe accepts the in-repo strategy and rejects a legacy one."""
+    from lmcache.v1.multiprocess.modules import engine_driven_transfer as edt
+
+    assert edt._strategy_reports_released_keys(InlineTransferStrategy(MagicMock()))
+    assert not edt._strategy_reports_released_keys(_LegacyStrategy())
+
+
+def test_off_mode_legacy_strategy_reports_miss_without_loading() -> None:
+    """Query-only mode fails closed instead of calling a legacy strategy."""
+    module, ctx = _engine_module_for(_LegacyStrategy(), lookup_prefetch=False)
+    response = module.prepare_retrieve(key=_worker_key(2), instance_id=4)
+    assert response.success is False
+    # Nothing was locked before the capability check, so nothing to release.
+    module._deferred_loader.load.assert_not_called()
+    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def test_on_mode_never_passes_released_keys_to_strategy() -> None:
+    """Prefetching mode keeps the legacy call shape for legacy strategies."""
+    strategy = _LegacyStrategy()
+    seen: list[dict] = []
+
+    def _prepare(**kwargs: object) -> PrepareRetrieveResponse:
+        seen.append(dict(kwargs))
+        return PrepareRetrieveResponse(success=True, data=b"", context={})
+
+    strategy.prepare_retrieve = _prepare  # type: ignore[method-assign]
+    module, _ctx = _engine_module_for(strategy, lookup_prefetch=True)
+    response = module.prepare_retrieve(key=_worker_key(2), instance_id=4)
+    assert response.success is True
+    assert len(seen) == 1
+    assert "released_keys" not in seen[0]

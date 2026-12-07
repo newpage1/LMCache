@@ -176,6 +176,15 @@ class TransferStrategy(abc.ABC):
 
         Returns:
             Transport-specific retrieve preparation response.
+
+        Note:
+            ``released_keys`` extends this ABC after it was first published.
+            Every subclass must accept it (directly or via ``**kwargs``):
+            with ``--no-lookup-prefetch`` the engine-driven transfer module
+            passes it so a failed prepare releases exactly the deferred
+            load's remainder.  A subclass that cannot report its releases
+            makes query-only engine-driven retrieves report a miss rather
+            than risk a double release.
         """
 
     @abc.abstractmethod
