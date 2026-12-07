@@ -60,6 +60,11 @@ class Session:
     # at lookup time.  Lock-release paths consult this flag instead of
     # inferring lock ownership from ``prefetch_locked_gids``.
     lookup_prefetch_enabled: bool = True
+    # Whether the load policy allowed the current lookup's key set to be
+    # loaded at RETRIEVE time.  Persisted at lookup time so that a later
+    # RETRIEVE can decide whether a deferred load is authorized without
+    # recomputing the policy verdict.
+    lookup_policy_allowed: bool = True
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
     # Per-instance deferred L2 loads (query-only mode): the RETRIEVE key a
     # load served and the L1 read-lock owners it took, keyed by instance id.
@@ -249,6 +254,7 @@ class Session:
         key: IPCCacheServerKey,
         group_windows: tuple[int, ...],
         lookup_prefetch_enabled: bool = True,
+        policy_allowed: bool = True,
     ) -> None:
         """Record a new lookup and reset its per-lookup release state.
 
@@ -260,6 +266,9 @@ class Session:
                 into L1 (True) or only queries hit locations (False).  When
                 False the session holds no lookup-time L1 read locks, and
                 lock-release paths must skip this lookup's results.
+            policy_allowed: Whether the load policy allows this lookup's
+                key set to be loaded at RETRIEVE time.  Persisted so the
+                deferred load does not recompute the verdict.
         """
         with self._lock:
             self.lookup_ipc_key = key
@@ -267,6 +276,7 @@ class Session:
             self.prefetch_locked_gids = ()
             self.prefetch_group_windows = group_windows
             self.lookup_prefetch_enabled = lookup_prefetch_enabled
+            self.lookup_policy_allowed = policy_allowed
             self._lookup_generation += 1
             self._failed_retrieve_releases.clear()
             self._prefetch_owners.clear()
@@ -381,12 +391,51 @@ class Session:
             self._failed_retrieve_releases.add(owner)
             return True
 
+    def authorize_deferred_load(self, key: IPCCacheServerKey) -> int | None:
+        """Authorize a RETRIEVE-time deferred load for ``key``.
+
+        A deferred load may only run when the latest lookup ran in
+        query-only mode, the load policy allowed that lookup's key set,
+        and the RETRIEVE range falls inside the range that lookup covered.
+        The returned lookup generation must be handed back when adopting
+        the load's lock owners, so a lookup that superseded this one
+        invalidates the load before it locks anything.
+
+        Args:
+            key: The RETRIEVE key the deferred load would serve.
+
+        Returns:
+            The lookup generation the load is authorized against, or
+            ``None`` when no deferred load may run (the caller must treat
+            the retrieve as a terminal miss).
+        """
+        with self._lock:
+            if self.lookup_prefetch_enabled:
+                return None
+            if not self.lookup_policy_allowed:
+                return None
+            lookup_key = self.lookup_ipc_key
+            if lookup_key is None:
+                return None
+            same_lookup = (
+                key.model_name == lookup_key.model_name
+                and key.world_size == lookup_key.world_size
+                and key.token_bytes == lookup_key.token_bytes
+                and key.cache_salt == lookup_key.cache_salt
+                and key.start >= lookup_key.start
+                and key.end <= lookup_key.end
+            )
+            if not same_lookup:
+                return None
+            return self._lookup_generation
+
     def adopt_deferred_load_owners(
         self,
         instance_id: int,
         key: IPCCacheServerKey,
         owners: dict[ObjectKey, int],
-    ) -> None:
+        lookup_generation: int,
+    ) -> bool:
         """Record one instance's RETRIEVE-time deferred-load lock ownership.
 
         Used only in query-only mode (``lookup_prefetch=False``): the
@@ -397,10 +446,20 @@ class Session:
             instance_id: The worker instance whose RETRIEVE loaded the keys.
             key: The RETRIEVE key the deferred load served.
             owners: The L1 read-lock owners map of the completed load.
+            lookup_generation: The generation returned by
+                :meth:`authorize_deferred_load` before the load ran.
+
+        Returns:
+            True when the ownership was recorded.  False when the lookup
+            was superseded (stale generation): the caller must release
+            ``owners`` itself and treat the retrieve as a miss.
         """
         with self._lock:
+            if lookup_generation != self._lookup_generation:
+                return False
             self._prefetch_owners.update(owners)
             self._deferred_loads[instance_id] = (key, dict(owners))
+            return True
 
     def claim_deferred_load_owners(
         self,

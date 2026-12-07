@@ -258,12 +258,14 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - ``True``
      - Whether ``LOOKUP`` prefetches the L2 hits into L1 (the default,
        legacy behavior) or only queries the hit set. With
-       ``--no-lookup-prefetch``, ``LOOKUP`` answers the same L1+L2 hit
-       count without moving any data or holding any L1 read locks; the
-       L2 hits are loaded into L1 during ``RETRIEVE``
+       ``--no-lookup-prefetch``, ``LOOKUP`` reports the same hit
+       locations without moving any data or holding any L1 read locks;
+       the L2 hits are loaded into L1 during ``RETRIEVE``
        (server-driven transfer) or ``PREPARE_RETRIEVE`` (engine-driven
        transfer) instead, and the retrieve reports a miss if that load
-       fails or times out. See `Lookup prefetch switch`_ below.
+       fails or times out. Not supported with ``--engine-type blend``
+       (CacheBlend has no query-only lookup path). See
+       `Lookup prefetch switch`_ below.
    * - ``--retrieve-load-timeout-seconds``
      - ``30.0``
      - Only used with ``--no-lookup-prefetch``: per-request deadline
@@ -271,6 +273,14 @@ Source: ``lmcache/v1/multiprocess/config.py``
        issued during RETRIEVE. When the deadline passes, the retrieve
        reports a miss for the not-yet-loaded keys and a background
        thread releases the load's L1 locks once it completes.
+   * - ``--lookup-query-timeout-seconds``
+     - ``30.0``
+     - Only used with ``--no-lookup-prefetch``: deadline (seconds,
+       positive and finite) for one query-only ``LOOKUP``'s L2 existence
+       probe. On expiry the probe reports an all-miss for the slow
+       adapter, unlocks the keys it pinned, and frees its query worker;
+       the adapter's lease TTL remains the backstop for pins the timed-out
+       call had not yet returned. See `Lookup prefetch switch`_ below.
    * - ``--enable-segmented-prefix``
      - ``False``
      - CacheBlend (``--engine-type blend``) only: on a mid-prefix L2 retrieve
@@ -309,12 +319,16 @@ L2-to-L1 prefetch task that stages the L2 hits in L1 under read locks;
 ``RETRIEVE`` then reads from L1.  This is the legacy behavior, byte for
 byte: hit counts, lock lifetimes, and lookup events are unchanged.
 
-**Off (``--no-lookup-prefetch``).** ``LOOKUP`` answers the identical
-L1+L2 hit count but moves no data: it probes L1 with a transient read
-lock, queries each L2 adapter, releases both immediately, and reports
-the union as the hit set (``MP_LOOKUP_PREFETCH_END`` carries
-``lookup_prefetch: False`` metadata).  The actual L2-to-L1 load happens
-in the retrieve phase:
+**Off (``--no-lookup-prefetch``).** ``LOOKUP`` reports the same hit
+locations it would otherwise prefetch, but moves no data: it probes L1
+with a transient read lock, queries each L2 adapter, releases both
+immediately, and reports the union as the hit set
+(``MP_LOOKUP_PREFETCH_END`` carries ``lookup_prefetch: False``
+metadata).  The reported hit count can therefore exceed the number of
+chunks a later ``RETRIEVE`` actually serves: the report is a hit
+*location* set, not a promise that the data will still be servable
+(a failed deferred load turns that retrieve into a miss).  The actual
+L2-to-L1 load happens in the retrieve phase:
 
 - server-driven transfer (``--supported-transfer-mode lmcache_driven``):
   ``RETRIEVE`` loads the L2 hits into L1 before reading them and
@@ -322,8 +336,9 @@ in the retrieve phase:
 - engine-driven transfer (``--supported-transfer-mode engine_driven``):
   ``PREPARE_RETRIEVE`` performs the same deferred load.
 
-The deferred load uses the same lock mode as a prefetch task (one
-``num_kv_readers`` read lock per key).  If it fails, only partially
+The per-worker deferred load takes one read lock per key
+(``num_kv_readers=1``), independent of the request's
+``num_kv_readers`` fan-out.  If it fails, only partially
 covers the required keys, or exceeds
 ``--retrieve-load-timeout-seconds``, the retrieve reports a miss for
 those keys -- the engine recomputes them, never reading uninitialized
@@ -331,6 +346,18 @@ memory -- and the load's already-taken L1 locks are released (a
 background drain thread releases them after a timeout abandonment once
 the transfer completes).  Sliding-window requests load the
 ``fetching_policy='prefix'`` suffix; the engine recomputes the head.
+
+The query-only ``LOOKUP`` bounds each adapter's existence probe with
+``--lookup-query-timeout-seconds``.  A probe that exceeds the deadline (or
+whose adapter raises) reports an all-miss for that adapter and unlocks
+what it had pinned, so a wedged adapter cannot hold the lookup worker;
+the adapter's own lease TTL is the backstop for locks a timed-out call had
+not yet returned.  Request teardown also cancels any probe still running
+for that request and drops its job record.
+
+``--no-lookup-prefetch`` is rejected at startup for
+``--engine-type blend``: CacheBlend composes non-prefix reuse at retrieve
+time and has no query-only lookup path.
 
 .. note::
 
