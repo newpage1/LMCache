@@ -255,7 +255,7 @@ class Session:
         group_windows: tuple[int, ...],
         lookup_prefetch_enabled: bool = True,
         policy_allowed: bool = True,
-    ) -> None:
+    ) -> list[dict[ObjectKey, int]]:
         """Record a new lookup and reset its per-lookup release state.
 
         Args:
@@ -269,8 +269,16 @@ class Session:
             policy_allowed: Whether the load policy allows this lookup's
                 key set to be loaded at RETRIEVE time.  Persisted so the
                 deferred load does not recompute the verdict.
+
+        Returns:
+            The deferred-load owner maps the previous lookup still held,
+            one per instance still awaiting its RETRIEVE.  A retried LOOKUP
+            for the same request supersedes them: the caller releases their
+            L1 read locks, because the RETRIEVE that would have claimed
+            them will never arrive.
         """
         with self._lock:
+            stale_owners = [owners for _key, owners in self._deferred_loads.values()]
             self.lookup_ipc_key = key
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
@@ -281,6 +289,7 @@ class Session:
             self._failed_retrieve_releases.clear()
             self._prefetch_owners.clear()
             self._deferred_loads.clear()
+            return stale_owners
 
     def record_prefetch_result(
         self,

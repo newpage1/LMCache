@@ -22,7 +22,7 @@ import threading
 from typing import Mapping
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
@@ -31,7 +31,7 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchTaskSpec,
 )
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 
 logger = init_logger(__name__)
@@ -143,7 +143,6 @@ class DeferredRetrieveLoader:
         # lookup-prefetch semantics and prefix-cache reuse.
         spec = PrefetchTaskSpec(
             key_groups=rows,
-            num_kv_readers=1,
             fetching_policy="prefix",
         )
         owners: dict[ObjectKey, int] | None = None

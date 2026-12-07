@@ -278,9 +278,10 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Only used with ``--no-lookup-prefetch``: deadline (seconds,
        positive and finite) for one query-only ``LOOKUP``'s L2 existence
        probe. On expiry the probe reports an all-miss for the slow
-       adapter, unlocks the keys it pinned, and frees its query worker;
-       the adapter's lease TTL remains the backstop for pins the timed-out
-       call had not yet returned. See `Lookup prefetch switch`_ below.
+       adapter, unlocks the keys it pinned, and frees its query worker; a
+       still-running adapter task is then polled by a background drain
+       thread, which unlocks the pins the task takes when it completes.
+       See `Lookup prefetch switch`_ below.
    * - ``--enable-segmented-prefix``
      - ``False``
      - CacheBlend (``--engine-type blend``) only: on a mid-prefix L2 retrieve
@@ -336,6 +337,13 @@ L2-to-L1 load happens in the retrieve phase:
 - engine-driven transfer (``--supported-transfer-mode engine_driven``):
   ``PREPARE_RETRIEVE`` performs the same deferred load.
 
+Engine-driven transfer hands the strategy a ``released_keys`` accumulator
+so a failed prepare releases exactly the deferred locks the strategy did
+not already release.  A third-party ``TransferStrategy`` must accept that
+parameter (see its ``prepare_retrieve`` docstring); one that cannot report
+its releases makes query-only engine-driven retrieves report a miss
+instead of risking a double release.
+
 The per-worker deferred load takes one read lock per key
 (``num_kv_readers=1``), independent of the request's
 ``num_kv_readers`` fan-out.  If it fails, only partially
@@ -349,11 +357,14 @@ the transfer completes).  Sliding-window requests load the
 
 The query-only ``LOOKUP`` bounds each adapter's existence probe with
 ``--lookup-query-timeout-seconds``.  A probe that exceeds the deadline (or
-whose adapter raises) reports an all-miss for that adapter and unlocks
-what it had pinned, so a wedged adapter cannot hold the lookup worker;
-the adapter's own lease TTL is the backstop for locks a timed-out call had
-not yet returned.  Request teardown also cancels any probe still running
-for that request and drops its job record.
+whose adapter raises) reports an all-miss for that adapter, unlocks what it
+had pinned, and frees the lookup worker.  The abandoned adapter task may
+still complete and pin keys afterwards, and only its own result names those
+keys (a task id yields its result to exactly one poller), so a background
+drain thread keeps polling the task for up to twice the timeout and unlocks
+the keys it reports pinned.  A task that never completes leaves its pins
+until the adapter closes.  Request teardown also cancels any probe still
+running for that request and drops its job record.
 
 ``--no-lookup-prefetch`` is rejected at startup for
 ``--engine-type blend``: CacheBlend composes non-prefix reuse at retrieve

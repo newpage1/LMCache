@@ -5,6 +5,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
+import inspect
 import threading
 import time
 
@@ -57,6 +58,44 @@ from .server_transfer import (
 logger = init_logger(__name__)
 
 _TRANSFER_OBSERVATION_TIMEOUT_SECONDS = 120.0
+
+
+# Capability cache keyed by strategy class: the query-only path probes a
+# strategy's signature once instead of passing a keyword a strategy that
+# predates the ABC would reject.
+_RELEASED_KEYS_SUPPORT: dict[type, bool] = {}
+
+
+def _strategy_reports_released_keys(strategy: TransferStrategy) -> bool:
+    """Whether ``strategy.prepare_retrieve`` accepts ``released_keys``.
+
+    The ``released_keys`` accumulator is newer than the ``TransferStrategy``
+    ABC.  A third-party strategy that predates it raises ``TypeError`` on
+    that keyword, so the query-only path probes the signature (once per
+    strategy class) instead of assuming support.  A concurrent first probe
+    from two workers may compute the same value twice; the result is
+    identical, so no lock is needed.
+
+    Args:
+        strategy: The concrete strategy instance.
+
+    Returns:
+        ``True`` when the signature accepts ``released_keys``, directly or
+        through ``**kwargs``.
+    """
+    strategy_type = type(strategy)
+    cached = _RELEASED_KEYS_SUPPORT.get(strategy_type)
+    if cached is not None:
+        return cached
+    try:
+        params = inspect.signature(strategy.prepare_retrieve).parameters
+        supported = "released_keys" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+    except (TypeError, ValueError):
+        supported = False
+    _RELEASED_KEYS_SUPPORT[strategy_type] = supported
+    return supported
 
 
 @dataclass
@@ -955,6 +994,13 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         strategy miss after a successful load releases every deferred read
         lock the strategy did not already release.
 
+        Query-only mode passes the ``released_keys`` accumulator to the
+        strategy, so a partial failure releases exactly the remainder.  A
+        strategy whose ``prepare_retrieve`` predates that parameter cannot
+        report what it released; query-only mode reports a miss for it
+        instead of guessing (the alternative is a double release, which
+        would decrement another reader's lock).
+
         Args:
             key: Cache key for the token range to retrieve.
             instance_id: Worker instance identifier.
@@ -979,15 +1025,28 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         windows = entry.metadata.group_windows
         # Query-only mode only: keys the strategy releases itself while it
         # reads, so the failure path below releases the rest of the deferred
-        # load's locks exactly once.
+        # load's locks exactly once.  Prefetching mode never passes the
+        # accumulator, keeping the legacy call shape for strategies that
+        # predate it.
+        query_only = not self._lookup_prefetch
         released: list[ObjectKey] = []
-        if not self._lookup_prefetch and chunk_start == 0:
-            # Query-only mode: the lookup pinned nothing, so PREPARE_RETRIEVE
-            # owes the L2 -> L1 load itself before the strategy reads.  The
-            # load covers the whole key range once, on the first page; later
-            # pages read the L1 data it landed, and a miss there means the
-            # engine's page-0 load was released (recompute is the answer).
-            if not self._load_deferred(key, instance_id, entry, group_keys, windows):
+        if query_only:
+            if not _strategy_reports_released_keys(strategy):
+                logger.error(
+                    "Strategy %s does not accept released_keys; a query-only "
+                    "retrieve cannot tell which deferred locks it releases, "
+                    "so it reports a miss instead of risking a double release",
+                    type(strategy).__name__,
+                )
+                return PrepareRetrieveResponse(success=False, data=b"", context={})
+            # The lookup pinned nothing, so PREPARE_RETRIEVE owes the L2 -> L1
+            # load itself before the strategy reads.  The load covers the whole
+            # key range once, on the first page; later pages read the L1 data
+            # it landed, and a miss there means the engine's page-0 load was
+            # already released (recompute is the answer).
+            if chunk_start == 0 and not self._load_deferred(
+                key, instance_id, entry, group_keys, windows
+            ):
                 return PrepareRetrieveResponse(success=False, data=b"", context={})
         if group_keys is not None and windows is not None:
             # Serve each group's in-window suffix only, as prefetch locked it:
@@ -1019,6 +1078,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
                 resolve_obj_keys = page_keys
 
+        prepare_kwargs: dict[str, Any] = {}
+        if query_only:
+            prepare_kwargs["released_keys"] = released
         try:
             response = strategy.prepare_retrieve(
                 key=key,
@@ -1026,19 +1088,19 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 resolve_obj_keys=resolve_obj_keys,
                 group_keys=group_keys,
                 group_first_chunk=group_first_chunk,
-                released_keys=released if not self._lookup_prefetch else None,
+                **prepare_kwargs,
             )
         except Exception:
             if not whole:
                 self._abandon_retrieve(
                     key, instance_id, chunk_start, end, window_keys, window_firsts
                 )
-            if not self._lookup_prefetch:
+            if query_only:
                 # The strategy raised after pinning or reading part of the
                 # deferred load; release whatever it did not report.
                 self._release_unreleased_deferred_owners(key, instance_id, released)
             raise
-        if not response.success and not self._lookup_prefetch:
+        if not response.success and query_only:
             self._release_unreleased_deferred_owners(key, instance_id, released)
         session = self._ctx.session_manager.get_or_create(key.request_id)
         if chunk_start == 0:

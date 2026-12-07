@@ -181,6 +181,15 @@ class TransferStrategy(abc.ABC):
 
         Returns:
             Transport-specific retrieve preparation response.
+
+        Note:
+            ``released_keys`` extends this ABC after it was first published.
+            Every subclass must accept it (directly or via ``**kwargs``):
+            with ``--no-lookup-prefetch`` the engine-driven transfer module
+            passes it so a failed prepare releases exactly the deferred
+            load's remainder.  A subclass that cannot report its releases
+            makes query-only engine-driven retrieves report a miss rather
+            than risk a double release.
         """
 
     @abc.abstractmethod
@@ -435,19 +444,23 @@ class InlineTransferStrategy(TransferStrategy):
         gid = -1
         try:
             for gid, g_keys in enumerate(group_keys):
-                chunks = self._read_group(g_keys, owners)
+                chunks = self._read_group(g_keys, owners, released_keys)
                 if chunks is None:
                     return PrepareRetrieveResponse(success=False, data=b"", context={})
                 group_chunks.append(chunks)
         finally:
             if len(group_chunks) < len(group_keys):
+                # The groups after the failing one were never read: release
+                # their locks and report them too, so a caller holding the
+                # same locks (a query-only RETRIEVE's deferred load) releases
+                # exactly the remainder and never double-releases.
                 unread = [k for g_keys in group_keys[gid + 1 :] for k in g_keys]
                 if unread:
                     self._storage_manager.finish_read_prefetched(
                         unread, l1_owners=owners
                     )
                     if released_keys is not None:
-                        released_keys.extend(prefetched_keys)
+                        released_keys.extend(unread)
 
         if grouped:
             firsts = list(group_first_chunk) or [0] * len(group_keys)
@@ -462,9 +475,18 @@ class InlineTransferStrategy(TransferStrategy):
         return PrepareRetrieveResponse(success=True, data=data, context={})
 
     def _read_group(
-        self, g_keys: list[ObjectKey], owners: "dict[ObjectKey, int] | None"
+        self,
+        g_keys: list[ObjectKey],
+        owners: "dict[ObjectKey, int] | None",
+        released_keys: list[ObjectKey] | None = None,
     ) -> list[torch.Tensor] | None:
         """Copy one group's prefetched chunks and release their read locks.
+
+        Args:
+            g_keys: The group's object keys.
+            owners: L1 owner per key, when the session pinned several L1s.
+            released_keys: Optional accumulator collecting the keys this call
+                released, so the caller can release exactly the remainder.
 
         Returns:
             The chunks, or None if any of them is missing.
@@ -491,6 +513,8 @@ class InlineTransferStrategy(TransferStrategy):
                 self._storage_manager.finish_read_prefetched(
                     prefetched_keys, l1_owners=owners
                 )
+                if released_keys is not None:
+                    released_keys.extend(prefetched_keys)
 
     def commit_retrieve(
         self,
