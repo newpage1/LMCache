@@ -22,6 +22,7 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    AttnWindowDesc,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -40,6 +41,10 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
     drop_mirrored_instance_state,
 )
+from lmcache.v1.multiprocess.modules.deferred_retrieve import (
+    DeferredRetrieveLoader,
+)
+from lmcache.v1.multiprocess.modules.lookup import resolve_prefetched_obj_keys
 from lmcache.v1.multiprocess.native_completion import (
     DeviceHostFuncDispatcher,
     submit_callback_to_stream,
@@ -259,13 +264,41 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         module = cls(
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
+            lookup_prefetch=build_ctx.mp_config.lookup_prefetch,
+            retrieve_load_timeout_seconds=(
+                build_ctx.mp_config.retrieve_load_timeout_seconds
+            ),
         )
         module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache"] = module
         return module
 
-    def __init__(self, ctx: MPCacheServerContext, fd_socket_path: str = "") -> None:
+    def __init__(
+        self,
+        ctx: MPCacheServerContext,
+        fd_socket_path: str = "",
+        lookup_prefetch: bool = True,
+        retrieve_load_timeout_seconds: float = 30.0,
+    ) -> None:
+        """Initialize the module.
+
+        Args:
+            ctx: The shared MP server context.
+            fd_socket_path: Unix socket for the FD-handoff channel.
+            lookup_prefetch: Whether LOOKUP prefetches L2 hits into L1
+                (legacy behavior).  ``False`` defers that load to RETRIEVE
+                via :class:`DeferredRetrieveLoader`.
+            retrieve_load_timeout_seconds: Deadline for one deferred load
+                before the retrieve reports a miss.
+        """
         self._ctx = ctx
+        # Server-wide lookup-prefetch switch; True keeps the legacy
+        # behavior (LOOKUP moves L2 hits into L1), False makes RETRIEVE
+        # load them via the deferred loader instead.
+        self._lookup_prefetch = lookup_prefetch
+        self._deferred_loader = DeferredRetrieveLoader(
+            ctx, retrieve_load_timeout_seconds
+        )
         self._cache_contexts: dict[int, ContextEntry] = {}
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
         # outside the request handlers, so register/unregister/store/retrieve and
@@ -384,6 +417,131 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if entry is not None:
                 entry.last_seen = now
             return entry
+
+    def _load_deferred(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        model_name: str,
+        obj_keys_per_obj_group: list[list[ObjectKey]],
+        attn_desc: AttnWindowDesc,
+        skipped_groups: set[int],
+    ) -> dict[ObjectKey, int] | None:
+        """Run the RETRIEVE-time L2 load for query-only lookups.
+
+        Args:
+            key: The worker-scoped RETRIEVE key (full hit range).
+            instance_id: The GPU instance issuing the retrieve.
+            model_name: The registered model name (layout lookup).
+            obj_keys_per_obj_group: Chunk-ordered keys per object group.
+            attn_desc: The registered attention-window descriptor.
+            skipped_groups: Aux (connector-private) groups to exclude.
+
+        Returns:
+            The L1 read-lock owners of the loaded keys, or ``None`` when
+            the load missed (timeout, partial coverage, missing session or
+            layouts) and the retrieve must fail.
+        """
+        if self._ctx.session_manager.get(key.request_id) is None:
+            # Without the session there is no ownership record to adopt
+            # the load's locks into, so a miss is the only safe answer.
+            logger.warning(
+                "RETRIEVE for request %s in query-only mode without a "
+                "lookup session; reporting a miss",
+                key.request_id,
+            )
+            return None
+        group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
+            model_name, key.world_size
+        )
+        if not group_layout_descs:
+            logger.error(
+                "No group layout descs for model %s world size %d; "
+                "cannot defer-load request %s",
+                model_name,
+                key.world_size,
+                key.request_id,
+            )
+            return None
+        read_groups = [
+            g for g in range(len(obj_keys_per_obj_group)) if g not in skipped_groups
+        ]
+        return self._deferred_loader.load(
+            instance_id,
+            key,
+            read_groups,
+            [obj_keys_per_obj_group[g] for g in read_groups],
+            [attn_desc.num_chunks_in_sw[g] for g in read_groups],
+            group_layout_descs,
+        )
+
+    def _release_failed_retrieve_locks(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+    ) -> None:
+        """Release only one failed instance's unconsumed lookup locks.
+
+        The lookup session is the ownership record.  If it is absent or does
+        not match the RETRIEVE range, no release is attempted: L1 locks are
+        anonymous refcounts, so guessing could consume a concurrent reader's
+        lock.  ``claim_failed_retrieve_release`` also makes duplicate failure
+        responses idempotent.
+        """
+        session = self._ctx.session_manager.get(key.request_id)
+        if session is None:
+            logger.warning(
+                "Cannot release RETRIEVE locks for unregistered instance %d: "
+                "request %s has no lookup session",
+                instance_id,
+                key.request_id,
+            )
+            return
+
+        deferred_owners = session.claim_deferred_load_owners(instance_id, key)
+        if deferred_owners is not None:
+            # Query-only mode: the deferred load locked exactly this set on
+            # this instance's behalf; release it and stop, since no
+            # lookup-time locks exist to release as well.
+            self._ctx.storage_manager.finish_read_prefetched(
+                list(deferred_owners),
+                read_locks=1,
+                l1_owners=deferred_owners,
+            )
+            logger.info(
+                "Released %d deferred-load locks of failed RETRIEVE for "
+                "request %s instance %d",
+                len(deferred_owners),
+                key.request_id,
+                instance_id,
+            )
+            return
+
+        lock_state = session.prepare_failed_retrieve_release(key)
+        if lock_state is None:
+            return
+        hit_chunks, locked_gids, group_windows, lookup_generation = lock_state
+        obj_keys = resolve_prefetched_obj_keys(
+            self._ctx,
+            key,
+            hit_chunks,
+            locked_gids,
+            group_windows=group_windows,
+        )
+        if not session.claim_failed_retrieve_release(
+            instance_id, key, lookup_generation
+        ):
+            return
+        if obj_keys:
+            # One failed RETRIEVE owns one read lock per key.  In
+            # particular, do not release the scheduler's whole MLA
+            # reservation here: the remaining TP workers and concurrent
+            # requests still own their independent read locks.
+            self._ctx.storage_manager.finish_read_prefetched(
+                obj_keys,
+                read_locks=1,
+                l1_owners=self._ctx.get_read_owners(key.request_id),
+            )
 
     def context_entries_snapshot(self) -> dict[int, ContextEntry]:
         """Return a shallow copy of the registry for iteration or status.
@@ -530,6 +688,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # Stop the drain thread before storage_manager.close() so any
         # in-flight completions reach a live storage manager.
         self._device_host_func_dispatcher.stop()
+        # Same ordering for the deferred-load drain thread: in-flight
+        # abandoned loads release against a live storage manager.
+        self._deferred_loader.close()
 
         with self._lock:
             entries = list(self._cache_contexts.values())
@@ -1239,6 +1400,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             second element indicates whether the key was successfully retrieved.
             The event handle is empty when no device work was submitted.
 
+        Notes:
+            With ``lookup_prefetch=False`` (query-only lookups) the lookup
+            pinned nothing, so this method first runs the deferred L2 ->
+            L1 load for the retained range and reports a miss if that load
+            fails; the read phase and lock release are then identical to
+            the prefetching mode.
+
         Raises:
             RuntimeError: If the backend does not support IPC event handles.
 
@@ -1387,6 +1555,26 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 if g not in skipped_groups
             )
 
+            if not self._lookup_prefetch:
+                # Query-only mode: the lookup pinned nothing, so RETRIEVE
+                # owes the L2 -> L1 load itself. On any load failure return
+                # a miss here, before the read loop: ``unsafe_read`` without
+                # held locks could race eviction of just-released objects.
+                loaded_owners = self._load_deferred(
+                    key,
+                    instance_id,
+                    model_name,
+                    obj_keys_per_obj_group,
+                    attn_desc,
+                    skipped_groups,
+                )
+                if loaded_owners is None:
+                    event_backend.record_event(event, cache_context.stream)
+                    return (
+                        event_backend.export_event(event, cache_context.device),
+                        False,
+                    )
+
             prefetched_keys: list[ObjectKey] = []
             read_owners = self._ctx.get_read_owners(key.request_id)
             retained_keys = [
@@ -1464,6 +1652,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         "finish_read_by_owner",
                         read_completion,
                     )
+                    if not self._lookup_prefetch:
+                        # The completion now owns the deferred locks'
+                        # release; drop the claim record so a later failed
+                        # RETRIEVE cannot double-release them.
+                        session = self._ctx.session_manager.get(key.request_id)
+                        if session is not None:
+                            session.discard_deferred_load_owners(instance_id, key)
                 num_tokens = (
                     num_chunks * chunk_size
                     + (key.end % chunk_size if unfull_obj_keys else 0)

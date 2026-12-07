@@ -2,12 +2,14 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
-from dataclasses import dataclass, replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from functools import partial
 import threading
 import time
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
@@ -16,11 +18,13 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
+    PrefetchResult,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.engine_context import (
@@ -46,6 +50,44 @@ logger = init_logger(__name__)
 
 # Stateless, so one instance can serve every LookupModule.
 _DEFAULT_LOAD_POLICY = DefaultKVLoadPolicy({})
+
+# Off-mode lookups probe L1/L2 on a small thread pool so the LOOKUP handler
+# itself never blocks on L2 latency: a status RPC left unanswered for the MQ
+# timeout marks the server unhealthy, so handlers must stay fast.
+_LOOKUP_QUERY_WORKERS = 4
+# Sleep between two ``query_lookup_and_lock_result`` polls in the query-only
+# path; each poll is a cheap completed-task check on the adapter.
+_LOOKUP_QUERY_POLL_SECONDS = 0.01
+
+
+def _empty_query_result(num_rows: int, num_cols: int) -> PrefetchResult:
+    """Build the all-miss fallback for a query-only lookup.
+
+    Args:
+        num_rows: Number of key groups (rows) in the lookup spec.
+        num_cols: Keys per row (the request's chunk count).
+
+    Returns:
+        A ``PrefetchResult`` with every cell unset, so the lookup resolves
+        as a miss and the engine recomputes the range.
+    """
+    return PrefetchResult(
+        hit_cells=[Bitmap(num_cols) for _ in range(num_rows)],
+        l1_hit_cells=[Bitmap(num_cols) for _ in range(num_rows)],
+        l2_hit_cells=[Bitmap(num_cols) for _ in range(num_rows)],
+    )
+
+
+@dataclass
+class _LookupQueryState:
+    """Result slot for a query-only lookup (``lookup_prefetch=False``).
+
+    The query thread assigns ``result`` and signals ``done`` last; the
+    handler thread consumes both through ``_consume_prefetch_result``.
+    """
+
+    done: threading.Event = field(default_factory=threading.Event)
+    result: PrefetchResult | None = None
 
 
 def _key_chunk_hashes(
@@ -263,6 +305,10 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    # Query-only mode (``lookup_prefetch=False``): carries the background
+    # existence-probe result instead of a storage-manager prefetch task.
+    # No L2->L1 data movement happens at lookup time for such jobs.
+    query_state: _LookupQueryState | None = None
 
 
 class LookupModule(DiscoverableModule):
@@ -291,15 +337,28 @@ class LookupModule(DiscoverableModule):
                 build_ctx.mp_config.kv_load_policy,
                 build_ctx.mp_config.runtime_plugin_config.extra_config,
             ),
+            lookup_prefetch=build_ctx.mp_config.lookup_prefetch,
         )
 
     def __init__(
         self,
         ctx: MPCacheServerContext,
         load_policy: KVLoadPolicy = _DEFAULT_LOAD_POLICY,
+        lookup_prefetch: bool = True,
     ) -> None:
         self._ctx = ctx
         self._load_policy = load_policy
+        self._lookup_prefetch = lookup_prefetch
+        # Created iff lookup_prefetch is disabled, so on-mode behavior (and
+        # its resource footprint) is exactly the baseline's.
+        self._query_executor: ThreadPoolExecutor | None = (
+            None
+            if lookup_prefetch
+            else ThreadPoolExecutor(
+                max_workers=_LOOKUP_QUERY_WORKERS,
+                thread_name_prefix="mp-lookup-query",
+            )
+        )
         self._prefetch_jobs: dict[str, _PrefetchJob] = {}
         self._prefetch_job_lock = threading.Lock()
         ctx.session_manager.destroy_listeners.append(self._release_unconsumed_lookup)
@@ -321,10 +380,20 @@ class LookupModule(DiscoverableModule):
         }
 
     def close(self) -> None:
-        """Stop releasing the unconsumed lookups of destroyed sessions."""
+        """Release resources owned by this module.
+
+        Stops releasing the unconsumed lookups of destroyed sessions, then
+        shuts down the query executor without waiting for in-flight probes:
+        each probe releases its transient locks in its own ``finally``, and
+        waiting would only delay server shutdown.  Queued probes that never
+        run leave their jobs unresolved, which is fine while the server is
+        going away.
+        """
         listeners = self._ctx.session_manager.destroy_listeners
         if self._release_unconsumed_lookup in listeners:
             listeners.remove(self._release_unconsumed_lookup)
+        if self._query_executor is not None:
+            self._query_executor.shutdown(wait=False, cancel_futures=True)
 
     # -----------------------------------------------------------------
     # Handlers
@@ -345,6 +414,12 @@ class LookupModule(DiscoverableModule):
 
         Before a prefetch that could load from an L2 adapter, publishes the
         token bindings of the looked-up chunks for cache-event subscribers.
+
+        With ``lookup_prefetch`` enabled (the default) this is exactly the
+        baseline behavior. With it disabled, no prefetch task is submitted:
+        a background probe reports the L1/L2 hit set, no L2->L1 data
+        movement happens at lookup time, and RETRIEVE loads the hit range
+        from L2 when the engine needs it.
 
         Args:
             key: Cache key with request_id embedded.
@@ -450,7 +525,11 @@ class LookupModule(DiscoverableModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
-        session.begin_lookup(key)
+        session.begin_lookup(
+            key,
+            tuple(attn_desc.num_chunks_in_sw),
+            lookup_prefetch_enabled=self._lookup_prefetch,
+        )
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
             model_name, world_size
@@ -570,10 +649,25 @@ class LookupModule(DiscoverableModule):
                 shard_replication_desc,
             ),
         )
-        handle = self._ctx.storage_manager.submit_prefetch_task(
-            spec,
-            external_request_id=key.request_id,
-        )
+        if self._lookup_prefetch:
+            handle = self._ctx.storage_manager.submit_prefetch_task(
+                spec,
+                external_request_id=key.request_id,
+            )
+            query_state = None
+        else:
+            # Query-only mode: no prefetch task is submitted, so no data
+            # moves and no L1 read locks are taken on the request's behalf.
+            # The -1 handle mirrors the early-exit jobs: the storage manager
+            # is never consulted for this job (the query_state branch below
+            # comes first), the handle only satisfies the job record.
+            handle = PrefetchHandle(
+                prefetch_request_id=-1,
+                external_request_id=key.request_id,
+                total_requested_keys=0,
+                submit_time=time.monotonic(),
+            )
+            query_state = _LookupQueryState()
         self._register_prefetch_job(
             _PrefetchJob(
                 handle=handle,
@@ -594,8 +688,15 @@ class LookupModule(DiscoverableModule):
                 model_name=model_name,
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
+                query_state=query_state,
             )
         )
+        if self._query_executor is not None:
+            # Exists iff lookup_prefetch is disabled, i.e. exactly for the
+            # query jobs registered above.
+            self._query_executor.submit(
+                self._run_lookup_query, spec, query_state, key.request_id
+            )
 
     @request_handler(HandlerType.BLOCKING)
     def query_prefetch_status(
@@ -659,7 +760,10 @@ class LookupModule(DiscoverableModule):
             )
             return 0
 
-        if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
+        if job.query_state is not None:
+            if not job.query_state.done.wait(timeout):
+                return None
+        elif not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
             return None
         return self.query_prefetch_status(request_id)
 
@@ -716,6 +820,19 @@ class LookupModule(DiscoverableModule):
             key.model_name, key.world_size
         )
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
+        if not session.lookup_prefetch_enabled:
+            # Query-only mode: the lookup took no L1 read locks and moved
+            # no data, so there is nothing to release — not even the
+            # abandoned-lookup ranges, which never locked anything either.
+            # Reporting ``prefetch_locked_gids`` as empty would instead
+            # claim "nothing locked" while the hit set still resolves, so
+            # the explicit flag is the source of truth here.
+            logger.info(
+                "free_lookup_locks for request %s skipped: lookup ran with "
+                "lookup_prefetch disabled",
+                key.request_id,
+            )
+            return
         if session.prefetch_hit_chunks < 0:
             # The lookup result has not reached the session yet (no
             # QUERY/WAIT_PREFETCH_STATUS consumed it). Hand it over now so
@@ -942,24 +1059,35 @@ class LookupModule(DiscoverableModule):
         )
 
     def _consume_prefetch_result(self, job: _PrefetchJob) -> int | None:
-        """Hand a finished prefetch result over to the request's session.
+        """Hand a finished lookup result over to the request's session.
 
         Takes the result from the storage manager (each result is returned
-        once), records the model-wide hit length, lock model and retained L1
-        owners on the session, emits ``MP_LOOKUP_PREFETCH_END`` and drops the
-        job. This is the only path that moves lookup state into the session,
-        so ``query_prefetch_status`` and ``free_lookup_locks`` cannot disagree
+        once) or from the query-only probe's state, records the model-wide
+        hit length, lock model and retained L1 owners on the session, emits
+        ``MP_LOOKUP_PREFETCH_END`` and drops the job. This is the only path
+        that moves lookup state into the session, so
+        ``query_prefetch_status`` and ``free_lookup_locks`` cannot disagree
         about what a lookup locked.
 
         Returns:
             The hit token count: the boundary of the unfull chunk read-locked
             after the hit prefix, else the hit prefix's tokens.
-            None while the prefetch is still running (the job is kept so a
-            later call can resolve it).
+            None while the prefetch (or query probe) is still running (the
+            job is kept so a later call can resolve it).
         """
-        result = self._ctx.storage_manager.query_prefetch_status(job.handle)
-        if result is None:
-            return None
+        if job.query_state is not None:
+            state = job.query_state
+            if not state.done.is_set():
+                return None
+            result = state.result
+            if result is None:
+                # Type narrowing only: the query thread assigns its result
+                # (all-miss on failure) before signaling ``done``.
+                return None
+        else:
+            result = self._ctx.storage_manager.query_prefetch_status(job.handle)
+            if result is None:
+                return None
         if job.row_windows:
             found_count, _retain = fold_unfold_grouped(
                 result.hit_cells, job.row_windows
@@ -1035,6 +1163,12 @@ class LookupModule(DiscoverableModule):
                     "request_hit_tokens": request_hit_tokens,
                     "l1_hit_keys": result.l1_hit_count,
                     "l2_hit_keys": result.l2_hit_count,
+                    # Explicit lock state for this lookup: False means the
+                    # reported hit set carries no lookup-time L1 read locks
+                    # (query-only mode); the L2->L1 load is deferred to
+                    # RETRIEVE.
+                    "lookup_prefetch": job.query_state is None,
+                    "lookup_locks_held": job.query_state is None,
                     "early_exit_reason": job.early_exit_reason,
                     "unfull_chunk_boundary": unfull_chunk_boundary,
                     "unfull_chunk_probes": unfull_chunk_probes,
@@ -1176,6 +1310,140 @@ class LookupModule(DiscoverableModule):
             raise ValueError(f"Session {session.request_id} has no lookup key")
         finish_lookup_read(
             self._ctx, session.lookup_ipc_key, list(l1_owners), l1_owners
+        )
+
+    def _run_lookup_query(
+        self,
+        spec: PrefetchTaskSpec,
+        state: _LookupQueryState,
+        request_id: str,
+    ) -> None:
+        """Probe L1/L2 existence for one lookup without moving any data.
+
+        Mirrors the prefetch controller's hit discovery (per-manager L1
+        reserve, per-adapter L2 lookup-and-lock) but releases every lock
+        before returning: the deferred RETRIEVE load re-acquires exactly the
+        range it transfers.  Any failure degrades to an all-miss result so
+        the job still resolves and the engine recomputes.
+
+        Runs on the query executor, never on a handler thread.  A lookup
+        task that never completes blocks this worker thread, matching the
+        on-mode request that would equally never finish on the controller.
+
+        Args:
+            spec: The task spec built by ``lookup()``.
+            state: The result slot to fill; ``done`` is signaled last.
+            request_id: The request, for failure logging.
+        """
+        num_rows = len(spec.key_groups)
+        num_cols = spec.group_size
+        try:
+            l1_found, l2_found = self._probe_storages(spec)
+            result = self._scatter_query_result(l1_found, l2_found, num_rows, num_cols)
+        except Exception:
+            logger.exception(
+                "Query-only lookup for request %s failed; reporting a miss",
+                request_id,
+            )
+            result = _empty_query_result(num_rows, num_cols)
+        state.result = result
+        state.done.set()
+
+    def _probe_storages(self, spec: PrefetchTaskSpec) -> tuple[Bitmap, Bitmap]:
+        """Probe L1 managers and L2 adapters for ``spec``'s keys.
+
+        Takes only transient locks: L1 read reservations are finished on
+        the same key set in a ``finally``, and each adapter's L2 lookup
+        locks are unlocked as soon as its bitmap returns.  Memory-tag
+        filters are not applied because ``lookup()`` always submits
+        tag-less specs (every manager and active adapter participates),
+        exactly as the on-mode submit does today.
+
+        Args:
+            spec: The lookup task spec.
+
+        Returns:
+            ``(l1_found, l2_found)`` flat bitmaps indexed in flattened
+            row-major key order; ``l2_found`` excludes keys already found
+            in L1.
+        """
+        flattened = [k for row in spec.key_groups for k in row.keys]
+        l1_found = Bitmap(len(flattened))
+        l2_found = Bitmap(len(flattened))
+
+        for manager in self._ctx.storage_manager.l1_managers:
+            locked_keys: list[ObjectKey] = []
+            try:
+                results = manager.reserve_read(flattened, spec.num_kv_readers)
+                for i, key in enumerate(flattened):
+                    error, _obj = results[key]
+                    if error == L1Error.SUCCESS:
+                        locked_keys.append(key)
+                        l1_found.set(i)
+            finally:
+                # Release the probe's reservations immediately: the
+                # deferred RETRIEVE load takes its own locks.
+                if locked_keys:
+                    manager.finish_read(locked_keys, spec.num_kv_readers)
+
+        for _desc, adapter in self._ctx.storage_manager.l2_adapters:
+            task_id = adapter.submit_lookup_and_lock_task(
+                flattened, spec.group_layout_descs
+            )
+            result_bitmap: Bitmap | None = None
+            while result_bitmap is None:
+                result_bitmap = adapter.query_lookup_and_lock_result(task_id)
+                if result_bitmap is None:
+                    time.sleep(_LOOKUP_QUERY_POLL_SECONDS)
+            pinned_keys: list[ObjectKey] = []
+            for i, key in enumerate(flattened):
+                if result_bitmap.test(i):
+                    pinned_keys.append(key)
+                    if not l1_found.test(i):
+                        l2_found.set(i)
+            if pinned_keys:
+                adapter.submit_unlock(pinned_keys)
+
+        return l1_found, l2_found
+
+    def _scatter_query_result(
+        self,
+        l1_found: Bitmap,
+        l2_found: Bitmap,
+        num_rows: int,
+        num_cols: int,
+    ) -> PrefetchResult:
+        """Reshape flat probe bitmaps into the per-row result layout.
+
+        Rows are uniform (``num_cols`` keys each), so flat index ``i`` maps
+        to row ``i // num_cols``, column ``i % num_cols``.  ``hit_cells``
+        is the union of the L1 and L2 finds; ``l1_hit_cells`` and
+        ``l2_hit_cells`` stay disjoint, as in the prefetch result contract.
+
+        Args:
+            l1_found: Flat bitmap of keys found in an L1 manager.
+            l2_found: Flat bitmap of keys found only in L2.
+            num_rows: Number of key groups (rows).
+            num_cols: Keys per row.
+
+        Returns:
+            The per-row ``PrefetchResult`` for the query-only lookup.
+        """
+        l1_rows = [Bitmap(num_cols) for _ in range(num_rows)]
+        l2_rows = [Bitmap(num_cols) for _ in range(num_rows)]
+        hit_rows = [Bitmap(num_cols) for _ in range(num_rows)]
+        for i in range(len(l1_found)):
+            row, col = i // num_cols, i % num_cols
+            if l1_found.test(i):
+                l1_rows[row].set(col)
+                hit_rows[row].set(col)
+            elif l2_found.test(i):
+                l2_rows[row].set(col)
+                hit_rows[row].set(col)
+        return PrefetchResult(
+            hit_cells=hit_rows,
+            l1_hit_cells=l1_rows,
+            l2_hit_cells=l2_rows,
         )
 
     def _active_prefetch_count(self) -> int:

@@ -254,6 +254,23 @@ Source: ``lmcache/v1/multiprocess/config.py``
        ``package.module:ClassName`` value loads a custom
        ``lmcache.v1.multiprocess.kv_load_policy.KVLoadPolicy`` subclass from
        the server's environment, constructed with ``--runtime-plugin-config``.
+   * - ``--lookup-prefetch`` / ``--no-lookup-prefetch``
+     - ``True``
+     - Whether ``LOOKUP`` prefetches the L2 hits into L1 (the default,
+       legacy behavior) or only queries the hit set. With
+       ``--no-lookup-prefetch``, ``LOOKUP`` answers the same L1+L2 hit
+       count without moving any data or holding any L1 read locks; the
+       L2 hits are loaded into L1 during ``RETRIEVE``
+       (server-driven transfer) or ``PREPARE_RETRIEVE`` (engine-driven
+       transfer) instead, and the retrieve reports a miss if that load
+       fails or times out. See `Lookup prefetch switch`_ below.
+   * - ``--retrieve-load-timeout-seconds``
+     - ``30.0``
+     - Only used with ``--no-lookup-prefetch``: per-request deadline
+       (seconds, positive and finite) for the deferred L2-to-L1 load
+       issued during RETRIEVE. When the deadline passes, the retrieve
+       reports a miss for the not-yet-loaded keys and a background
+       thread releases the load's L1 locks once it completes.
    * - ``--enable-segmented-prefix``
      - ``False``
      - CacheBlend (``--engine-type blend``) only: on a mid-prefix L2 retrieve
@@ -279,6 +296,60 @@ Source: ``lmcache/v1/multiprocess/config.py``
        / linear-attention hybrids so their recurrent state is cached
        independently. For a non-hybrid model it makes no difference — every
        layer resolves to one object group. See :doc:`/mp/hybrid_models`.
+
+Lookup prefetch switch
+----------------------
+
+``--lookup-prefetch`` (default on) and ``--retrieve-load-timeout-seconds``
+control **when** the MP server moves L2 hits into L1, without changing what
+counts as a hit or what the engine receives.
+
+**On (default).** ``LOOKUP`` both queries the hit set and submits the
+L2-to-L1 prefetch task that stages the L2 hits in L1 under read locks;
+``RETRIEVE`` then reads from L1.  This is the legacy behavior, byte for
+byte: hit counts, lock lifetimes, and lookup events are unchanged.
+
+**Off (``--no-lookup-prefetch``).** ``LOOKUP`` answers the identical
+L1+L2 hit count but moves no data: it probes L1 with a transient read
+lock, queries each L2 adapter, releases both immediately, and reports
+the union as the hit set (``MP_LOOKUP_PREFETCH_END`` carries
+``lookup_prefetch: False`` metadata).  The actual L2-to-L1 load happens
+in the retrieve phase:
+
+- server-driven transfer (``--supported-transfer-mode lmcache_driven``):
+  ``RETRIEVE`` loads the L2 hits into L1 before reading them and
+  transferring to the GPU;
+- engine-driven transfer (``--supported-transfer-mode engine_driven``):
+  ``PREPARE_RETRIEVE`` performs the same deferred load.
+
+The deferred load uses the same lock mode as a prefetch task (one
+``num_kv_readers`` read lock per key).  If it fails, only partially
+covers the required keys, or exceeds
+``--retrieve-load-timeout-seconds``, the retrieve reports a miss for
+those keys -- the engine recomputes them, never reading uninitialized
+memory -- and the load's already-taken L1 locks are released (a
+background drain thread releases them after a timeout abandonment once
+the transfer completes).  Sliding-window requests load the
+``fetching_policy='prefix'`` suffix; the engine recomputes the head.
+
+.. note::
+
+   ``lmcache.mp.eager_prefetch`` (a vLLM connector
+   ``kv_connector_extra_config`` key) is **not** an alternative to this
+   switch.  It changes *when the client submits LOOKUP* -- at waiting
+   queue admission instead of scheduler admission -- so L2-to-L1
+   staging can overlap queue wait.  It does not change what LOOKUP or
+   RETRIEVE do.  The two are orthogonal: any combination
+   (eager or not) x (prefetching or query-only lookups) is valid, and
+   eager prefetch with ``--no-lookup-prefetch`` still yields
+   query-only early lookups whose hits are loaded at RETRIEVE.
+
+.. warning::
+
+   This switch targets the resource-block v1 multiprocess pipeline.
+   The resource-block v2 path is not part of this server and is not
+   covered by this switch; ``--no-lookup-prefetch`` on a v2 deployment
+   is unsupported.
 
 Lookup Hash Logging
 -------------------

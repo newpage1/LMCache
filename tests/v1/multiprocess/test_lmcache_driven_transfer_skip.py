@@ -186,6 +186,9 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
 
     ctx.storage_manager.unsafe_read = MagicMock(side_effect=fake_read)
     module._ctx = ctx
+    # ``__new__`` bypasses ``__init__``; these are the attributes ``retrieve``
+    # consults.  Prefetch-on is the baseline lookup behavior these tests pin.
+    module._lookup_prefetch = True
 
     transfer_calls: list[tuple[int, list]] = []
 
