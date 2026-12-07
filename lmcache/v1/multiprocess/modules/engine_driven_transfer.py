@@ -15,6 +15,7 @@ from lmcache.logging import init_logger
 from lmcache.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
     AttnWindowDesc,
+    FULL_ATTENTION_WINDOW_CHUNKS,
     MemoryLayoutDesc,
     ObjectKey,
 )
@@ -42,6 +43,7 @@ from lmcache.v1.periodic_thread import (
 )
 
 # Local
+from .deferred_retrieve import DeferredRetrieveLoader
 from .server_transfer import (
     TransferStrategy,
     create_transfer_strategy,
@@ -95,10 +97,39 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "lmcache_driven":
             return None
-        return cls(build_ctx.engine_context)
+        return cls(
+            build_ctx.engine_context,
+            lookup_prefetch=build_ctx.mp_config.lookup_prefetch,
+            retrieve_load_timeout_seconds=(
+                build_ctx.mp_config.retrieve_load_timeout_seconds
+            ),
+        )
 
-    def __init__(self, ctx: MPCacheServerContext) -> None:
+    def __init__(
+        self,
+        ctx: MPCacheServerContext,
+        lookup_prefetch: bool = True,
+        retrieve_load_timeout_seconds: float = 30.0,
+    ) -> None:
+        """Initialize the module.
+
+        Args:
+            ctx: The shared MP server context.
+            lookup_prefetch: Whether LOOKUP prefetches L2 hits into L1
+                (legacy behavior).  ``False`` defers that load to
+                PREPARE_RETRIEVE via :class:`DeferredRetrieveLoader`.
+            retrieve_load_timeout_seconds: Deadline for one deferred load
+                before the retrieve reports a miss.
+        """
         self._ctx = ctx
+        # Server-wide lookup-prefetch switch; True keeps the legacy
+        # behavior (LOOKUP moves L2 hits into L1), False makes the
+        # engine-driven PREPARE_RETRIEVE load them via the deferred
+        # loader instead.
+        self._lookup_prefetch = lookup_prefetch
+        self._deferred_loader = DeferredRetrieveLoader(
+            ctx, retrieve_load_timeout_seconds
+        )
         self._engine_driven_contexts: dict[int, EngineDrivenContextEntry] = {}
         self._strategies: dict[int, TransferStrategy] = {}
         # Guards _engine_driven_contexts and _strategies together (the reaper
@@ -161,6 +192,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     def close(self) -> None:
         """Stop observation cleanup, release registrations and end observations."""
         self._observation_cleanup.stop()
+        # Stop the deferred-load drain thread while the storage manager is
+        # still live, so in-flight abandoned completions release cleanly.
+        self._deferred_loader.close()
         with self._lock:
             self._engine_driven_contexts.clear()
             self._strategies.clear()
@@ -327,6 +361,76 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if not layouts:
             return None
         return self._resolve_obj_keys_by_group(key, len(layouts))
+
+    def _load_deferred(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        entry: EngineDrivenContextEntry,
+        group_keys: "list[list[ObjectKey]] | None",
+        windows: "tuple[int, ...] | None",
+    ) -> bool:
+        """Run the RETRIEVE-time deferred L2 load for query-only lookups.
+
+        Args:
+            key: The worker-scoped RETRIEVE key (full hit range).
+            instance_id: The worker instance issuing the retrieve.
+            entry: The instance's registered non-GPU context.
+            group_keys: Group-major full-range keys, or ``None`` for the
+                legacy single-group protocol.
+            windows: The instance's per-group sliding windows, or ``None``
+                when the protocol does full-attention reads.
+
+        Returns:
+            True when the load landed and the session adopted its locks;
+            False on any miss, in which case the caller reports a miss.
+        """
+        session = self._ctx.session_manager.get(key.request_id)
+        if session is None:
+            # Without the session there is no ownership record to adopt
+            # the load's locks into, so a miss is the only safe answer.
+            logger.warning(
+                "PREPARE_RETRIEVE for request %s in query-only mode "
+                "without a lookup session; reporting a miss",
+                key.request_id,
+            )
+            return False
+        group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
+            entry.model_name, entry.world_size
+        )
+        if not group_layout_descs:
+            logger.error(
+                "No group layout descs for model %s world size %d; "
+                "cannot defer-load request %s",
+                entry.model_name,
+                entry.world_size,
+                key.request_id,
+            )
+            return False
+        if group_keys is not None and windows is not None:
+            obj_keys_per_obj_group = group_keys
+            group_windows = list(windows)
+        else:
+            # Legacy single-group protocol: group 0 with full attention.
+            obj_keys_per_obj_group = [self._resolve_single_group_obj_keys(key)]
+            group_windows = [FULL_ATTENTION_WINDOW_CHUNKS]
+        if any(g not in group_layout_descs for g in range(len(obj_keys_per_obj_group))):
+            logger.error(
+                "Group layout descs %s do not cover every object group of "
+                "request %s; cannot defer-load",
+                sorted(group_layout_descs),
+                key.request_id,
+            )
+            return False
+        owners = self._deferred_loader.load(
+            instance_id,
+            key,
+            list(range(len(obj_keys_per_obj_group))),
+            obj_keys_per_obj_group,
+            group_windows,
+            group_layout_descs,
+        )
+        return owners is not None
 
     @request_handler()
     def register_kv_cache_engine_driven_context(
@@ -655,6 +759,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     ) -> PrepareRetrieveResponse:
         """Prepare prefetched chunks and begin observing a successful transfer.
 
+        With ``lookup_prefetch=False`` (query-only lookups) the lookup
+        pinned nothing, so the deferred L2 -> L1 load runs here first and
+        a load failure reports a miss without consulting the strategy.
+
         Args:
             key: Cache key for the token range to retrieve.
             instance_id: Worker instance identifier.
@@ -670,6 +778,11 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         group_keys = self._group_keys_for(entry, key)
         group_first_chunk: list[int] = []
         windows = entry.metadata.group_windows
+        if not self._lookup_prefetch:
+            # Query-only mode: the lookup pinned nothing, so PREPARE_RETRIEVE
+            # owes the L2 -> L1 load itself before the strategy reads.
+            if not self._load_deferred(key, instance_id, entry, group_keys, windows):
+                return PrepareRetrieveResponse(success=False, data=b"", context={})
         if group_keys is not None and windows is not None:
             # Serve each group's in-window suffix only, as prefetch locked it:
             # a sliding-window or recurrent group's earlier chunks are not
@@ -721,6 +834,11 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         _, strategy = self._resolve_for_transfer(instance_id)
         session = self._ctx.session_manager.get_or_create(key.request_id)
+        if not self._lookup_prefetch:
+            # The retrieve's release responsibility has been handed to the
+            # strategy path (inline: prepare's finally; SHM: this commit),
+            # so drop the claim record a later duplicate cannot use.
+            session.discard_deferred_load_owners(instance_id, key)
         st = session.extras.pop("retrieve_start_time", None)
         result = False
         try:

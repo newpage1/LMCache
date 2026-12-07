@@ -51,7 +51,20 @@ class Session:
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
     prefetch_group_windows: tuple[int, ...] = ()
+    # True (default) when the latest lookup prefetched L2 hits into L1 and
+    # therefore holds L1 read locks on the request's behalf; False in
+    # query-only mode (``lookup_prefetch=False``), where nothing is pinned
+    # at lookup time.  Lock-release paths consult this flag instead of
+    # inferring lock ownership from ``prefetch_locked_gids``.
+    lookup_prefetch_enabled: bool = True
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
+    # Per-instance deferred L2 loads (query-only mode): the RETRIEVE key a
+    # load served and the L1 read-lock owners it took, keyed by instance id.
+    # A failed RETRIEVE claims its instance's entry to release exactly that
+    # lock set.
+    _deferred_loads: dict[int, tuple[IPCCacheServerKey, dict[ObjectKey, int]]] = field(
+        default_factory=dict, repr=False
+    )
     extras: dict[str, Any] = field(default_factory=dict)
     _lookup_generation: int = field(default=0, repr=False)
     _failed_retrieve_releases: set[tuple[int, int, int, int, int]] = field(
@@ -155,16 +168,29 @@ class Session:
         self,
         key: IPCCacheServerKey,
         group_windows: tuple[int, ...],
+        lookup_prefetch_enabled: bool = True,
     ) -> None:
-        """Record a new lookup and reset its per-lookup release state."""
+        """Record a new lookup and reset its per-lookup release state.
+
+        Args:
+            key: The lookup key that identifies the request context.
+            group_windows: Number of retained sliding-window chunks per
+                attention layer group.
+            lookup_prefetch_enabled: Whether this lookup prefetches L2 hits
+                into L1 (True) or only queries hit locations (False).  When
+                False the session holds no lookup-time L1 read locks, and
+                lock-release paths must skip this lookup's results.
+        """
         with self._lock:
             self.lookup_ipc_key = key
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self.prefetch_group_windows = group_windows
+            self.lookup_prefetch_enabled = lookup_prefetch_enabled
             self._lookup_generation += 1
             self._failed_retrieve_releases.clear()
             self._prefetch_owners.clear()
+            self._deferred_loads.clear()
 
     def record_prefetch_result(
         self,
@@ -192,6 +218,16 @@ class Session:
             return None
 
         with self._lock:
+            if not self.lookup_prefetch_enabled:
+                # Query-only lookup: no lookup-time read locks exist, so a
+                # failed RETRIEVE has no lock share to release (the deferred
+                # load path releases its own locks).
+                logger.info(
+                    "Skipping failed-retrieve lock release for request %s: "
+                    "lookup ran with lookup_prefetch disabled",
+                    key.request_id,
+                )
+                return None
             lookup_key = self.lookup_ipc_key
             hit_chunks = self.prefetch_hit_chunks
             if lookup_key is None or hit_chunks < 0:
@@ -264,6 +300,90 @@ class Session:
                 return False
             self._failed_retrieve_releases.add(owner)
             return True
+
+    def adopt_deferred_load_owners(
+        self,
+        instance_id: int,
+        key: IPCCacheServerKey,
+        owners: dict[ObjectKey, int],
+    ) -> None:
+        """Record one instance's RETRIEVE-time deferred-load lock ownership.
+
+        Used only in query-only mode (``lookup_prefetch=False``): the
+        retrieve's deferred L2 load locks these keys on the instance's
+        behalf, and a later failed RETRIEVE releases exactly this set.
+
+        Args:
+            instance_id: The worker instance whose RETRIEVE loaded the keys.
+            key: The RETRIEVE key the deferred load served.
+            owners: The L1 read-lock owners map of the completed load.
+        """
+        with self._lock:
+            self._prefetch_owners.update(owners)
+            self._deferred_loads[instance_id] = (key, dict(owners))
+
+    def claim_deferred_load_owners(
+        self,
+        instance_id: int,
+        key: IPCCacheServerKey,
+    ) -> dict[ObjectKey, int] | None:
+        """Claim one instance's deferred-load locks for a failed RETRIEVE.
+
+        Pops the ownership recorded by :meth:`adopt_deferred_load_owners`
+        for ``instance_id``, so repeated failure responses are idempotent.
+
+        Args:
+            instance_id: The worker instance whose RETRIEVE failed.
+            key: The failed RETRIEVE key.
+
+        Returns:
+            The owners map to release, or ``None`` when the instance has no
+            deferred load on record or it served a different range; those
+            locks belong to their own retrieve and are left to it (and to
+            the read-lock TTL).
+        """
+        if key.worker_id is None:
+            return None
+        with self._lock:
+            entry = self._deferred_loads.get(instance_id)
+            if entry is None:
+                return None
+            adopt_key, owners = entry
+            if adopt_key.start != key.start or adopt_key.end != key.end:
+                # Not this retrieve's locks: leave them to the retrieve
+                # that actually adopted them.
+                return None
+            del self._deferred_loads[instance_id]
+            return owners
+
+    def discard_deferred_load_owners(
+        self,
+        instance_id: int,
+        key: IPCCacheServerKey,
+    ) -> None:
+        """Drop one instance's deferred-load record once its retrieve owns
+        the release.
+
+        The retrieve that adopted a deferred load submits a stream-ordered
+        read completion that releases exactly those locks.  Removing the
+        record here keeps a later failed RETRIEVE for the same instance and
+        range from releasing a lock set the completion already owns.
+
+        Args:
+            instance_id: The worker instance whose RETRIEVE submitted its
+                read completion.
+            key: The RETRIEVE key whose completion now owns the release.
+        """
+        if key.worker_id is None:
+            return
+        with self._lock:
+            entry = self._deferred_loads.get(instance_id)
+            if entry is None:
+                return
+            adopt_key, _ = entry
+            if adopt_key.start != key.start or adopt_key.end != key.end:
+                return
+            del self._deferred_loads[instance_id]
 
 
 class SessionManager:

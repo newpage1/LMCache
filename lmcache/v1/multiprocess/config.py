@@ -166,19 +166,64 @@ class MPServerConfig:
     server_modules: list[ExtServerModuleSpec] = field(default_factory=list)
     """Out-of-tree ``DiscoverableModule`` classes to import explicitly."""
 
+    lookup_prefetch: bool = True
+    """Whether the LOOKUP handler should prefetch L2 hits into L1.
+
+    ``True`` (default, legacy behavior): LOOKUP locks the L1 hits it finds and
+    submits a prefetch task that copies the L2 hits into L1, so RETRIEVE only
+    reads from L1.
+
+    ``False``: LOOKUP only reports the hit set (a read-only existence query
+    against L1 and L2); no L2-to-L1 data movement happens at LOOKUP time. The
+    deferred L2 load runs inside RETRIEVE instead, guarded by
+    ``retrieve_load_timeout_seconds``.
+
+    This switch is orthogonal to ``lmcache.mp.eager_prefetch``, which controls
+    *when* the client submits LOOKUP (prefill enqueue vs. scheduled batch
+    start) and says nothing about who moves the data."""
+
+    retrieve_load_timeout_seconds: float = 30.0
+    """Deadline (seconds) for the deferred L2 load performed by RETRIEVE when
+    ``lookup_prefetch`` is disabled. On expiry the load is abandoned, the
+    partially loaded L1 locks are released, and RETRIEVE reports a miss."""
+
     def __post_init__(self) -> None:
-        """Validate the chunk size and worker-reaping timeouts.
+        """Validate the chunk size, worker-reaping timeouts, and the
+        lookup-prefetch switch.
 
         Raises:
             ValueError: If the chunk size is not positive, a timeout is
                 non-finite, the reap timeout is negative or a non-zero value
-                below the 30 s floor, or the registration grace is below the
-                reap timeout.
+                below the 30 s floor, the registration grace is below the
+                reap timeout, ``lookup_prefetch`` is not a strict bool, or
+                ``retrieve_load_timeout_seconds`` is not a positive finite
+                float.
         """
         reap = self.worker_reap_timeout_seconds
         grace = self.worker_registration_grace_seconds
         if self.chunk_size < 1:
             raise ValueError(f"chunk size must be positive; got {self.chunk_size}")
+        if not isinstance(self.lookup_prefetch, bool):
+            raise ValueError(
+                "lookup_prefetch must be a bool (True or False); got "
+                f"{self.lookup_prefetch!r} of type "
+                f"{type(self.lookup_prefetch).__name__}"
+            )
+        if not isinstance(
+            self.retrieve_load_timeout_seconds, (int, float)
+        ) or isinstance(self.retrieve_load_timeout_seconds, bool):
+            raise ValueError(
+                "retrieve_load_timeout_seconds must be a float; got "
+                f"{self.retrieve_load_timeout_seconds!r} of type "
+                f"{type(self.retrieve_load_timeout_seconds).__name__}"
+            )
+        if not math.isfinite(self.retrieve_load_timeout_seconds) or (
+            self.retrieve_load_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "retrieve_load_timeout_seconds must be a positive finite "
+                f"float; got {self.retrieve_load_timeout_seconds}"
+            )
         if self.grpc_server_workers < 1:
             raise ValueError(
                 f"grpc server workers must be >= 1; got {self.grpc_server_workers}"
@@ -562,6 +607,28 @@ def add_mp_server_args(
         "custom KVLoadPolicy, constructed with --runtime-plugin-config.",
     )
     mp_group.add_argument(
+        "--lookup-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether LOOKUP prefetches L2 hits into L1 (True, default, is "
+        "the legacy behavior: LOOKUP submits an L2->L1 prefetch and keeps "
+        "the L1 read locks until the worker's RETRIEVE). With "
+        "--no-lookup-prefetch, LOOKUP only reports the L1+L2 hit set "
+        "without moving data, and RETRIEVE performs the deferred L2 load "
+        "under --retrieve-load-timeout-seconds. Orthogonal to the client's "
+        "lmcache.mp.eager_prefetch timing switch.",
+    )
+    mp_group.add_argument(
+        "--retrieve-load-timeout-seconds",
+        type=float,
+        default=30.0,
+        help="Deadline (s) for the deferred L2 load that RETRIEVE performs "
+        "when --no-lookup-prefetch is set. On expiry the retrieve reports a "
+        "miss and the partially loaded L1 locks are released. Ignored "
+        "(no deferred load exists) while lookup prefetch is enabled. "
+        "Default is 30.",
+    )
+    mp_group.add_argument(
         "--worker-registration-grace-seconds",
         type=float,
         default=3600.0,
@@ -665,6 +732,8 @@ def parse_args_to_mp_server_config(
         kv_load_policy=args.kv_load_policy,
         worker_registration_grace_seconds=args.worker_registration_grace_seconds,
         kv_event_log_size=args.kv_event_log_size,
+        lookup_prefetch=args.lookup_prefetch,
+        retrieve_load_timeout_seconds=args.retrieve_load_timeout_seconds,
         server_modules=parse_server_module_specs(args.server_module or []),
     )
 
