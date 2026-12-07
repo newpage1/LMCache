@@ -432,6 +432,46 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
         return owners is not None
 
+    def _release_unreleased_deferred_owners(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        released_keys: list[ObjectKey],
+    ) -> None:
+        """Release the deferred load's locks a failed PREPARE left pinned.
+
+        A failed strategy reports a miss but does not own the whole lock set:
+        the inline strategy finishes only the groups it fully read, and the
+        SHM strategy finishes what it pulled into SHM.  The deferred load's
+        remaining read locks are still pinned for this worker, so claim its
+        record and release exactly the keys not in ``released_keys``.
+        Claiming drops the record, so a later duplicate failure response
+        cannot release the same locks twice.
+
+        Args:
+            key: The failed PREPARE_RETRIEVE key.
+            instance_id: The worker instance whose deferred load pinned the
+                locks.
+            released_keys: Keys the strategy already released in this call.
+        """
+        session = self._ctx.session_manager.get(key.request_id)
+        if session is None:
+            return
+        owners = session.claim_deferred_load_owners(instance_id, key)
+        if owners is None:
+            return
+        released = set(released_keys)
+        remaining = {
+            obj_key: owner
+            for obj_key, owner in owners.items()
+            if obj_key not in released
+        }
+        if not remaining:
+            return
+        self._ctx.storage_manager.finish_read_prefetched(
+            list(remaining), read_locks=1, l1_owners=remaining
+        )
+
     @request_handler()
     def register_kv_cache_engine_driven_context(
         self,
@@ -761,7 +801,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         With ``lookup_prefetch=False`` (query-only lookups) the lookup
         pinned nothing, so the deferred L2 -> L1 load runs here first and
-        a load failure reports a miss without consulting the strategy.
+        a load failure reports a miss without consulting the strategy.  A
+        strategy miss after a successful load releases every deferred read
+        lock the strategy did not already release.
 
         Args:
             key: Cache key for the token range to retrieve.
@@ -778,6 +820,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         group_keys = self._group_keys_for(entry, key)
         group_first_chunk: list[int] = []
         windows = entry.metadata.group_windows
+        # Query-only mode only: keys the strategy releases itself while it
+        # reads, so the failure path below releases the rest of the deferred
+        # load's locks exactly once.
+        released: list[ObjectKey] = []
         if not self._lookup_prefetch:
             # Query-only mode: the lookup pinned nothing, so PREPARE_RETRIEVE
             # owes the L2 -> L1 load itself before the strategy reads.
@@ -799,7 +845,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             resolve_obj_keys=self._resolve_single_group_obj_keys,
             group_keys=group_keys,
             group_first_chunk=group_first_chunk,
+            released_keys=released if not self._lookup_prefetch else None,
         )
+        if not response.success and not self._lookup_prefetch:
+            self._release_unreleased_deferred_owners(key, instance_id, released)
         session = self._ctx.session_manager.get_or_create(key.request_id)
         session.extras["retrieve_start_time"] = time.perf_counter()
         if response.success:

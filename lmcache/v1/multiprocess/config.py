@@ -187,6 +187,12 @@ class MPServerConfig:
     ``lookup_prefetch`` is disabled. On expiry the load is abandoned, the
     partially loaded L1 locks are released, and RETRIEVE reports a miss."""
 
+    lookup_query_timeout_seconds: float = 30.0
+    """Deadline (seconds) for one query-only lookup's L2 existence probe when
+    ``lookup_prefetch`` is disabled. On expiry the probe reports an all-miss
+    for that adapter, unpins what it pinned, and frees its query worker so a
+    never-completing adapter cannot occupy the fixed lookup-query pool."""
+
     def __post_init__(self) -> None:
         """Validate the chunk size, worker-reaping timeouts, and the
         lookup-prefetch switch.
@@ -195,9 +201,11 @@ class MPServerConfig:
             ValueError: If the chunk size is not positive, a timeout is
                 non-finite, the reap timeout is negative or a non-zero value
                 below the 30 s floor, the registration grace is below the
-                reap timeout, ``lookup_prefetch`` is not a strict bool, or
-                ``retrieve_load_timeout_seconds`` is not a positive finite
-                float.
+                reap timeout, ``lookup_prefetch`` is not a strict bool,
+                ``retrieve_load_timeout_seconds`` or
+                ``lookup_query_timeout_seconds`` is not a positive finite
+                float, or ``lookup_prefetch`` is disabled together with the
+                blend engine.
         """
         reap = self.worker_reap_timeout_seconds
         grace = self.worker_registration_grace_seconds
@@ -208,6 +216,13 @@ class MPServerConfig:
                 "lookup_prefetch must be a bool (True or False); got "
                 f"{self.lookup_prefetch!r} of type "
                 f"{type(self.lookup_prefetch).__name__}"
+            )
+        if not self.lookup_prefetch and self.engine_type == "blend":
+            raise ValueError(
+                "lookup_prefetch=False is not supported with "
+                "engine_type='blend' (CacheBlend composes non-prefix reuse "
+                "at retrieve time and has no query-only lookup path); run "
+                "with lookup prefetch enabled or engine_type='default'"
             )
         if not isinstance(
             self.retrieve_load_timeout_seconds, (int, float)
@@ -223,6 +238,21 @@ class MPServerConfig:
             raise ValueError(
                 "retrieve_load_timeout_seconds must be a positive finite "
                 f"float; got {self.retrieve_load_timeout_seconds}"
+            )
+        if not isinstance(
+            self.lookup_query_timeout_seconds, (int, float)
+        ) or isinstance(self.lookup_query_timeout_seconds, bool):
+            raise ValueError(
+                "lookup_query_timeout_seconds must be a float; got "
+                f"{self.lookup_query_timeout_seconds!r} of type "
+                f"{type(self.lookup_query_timeout_seconds).__name__}"
+            )
+        if not math.isfinite(self.lookup_query_timeout_seconds) or (
+            self.lookup_query_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "lookup_query_timeout_seconds must be a positive finite "
+                f"float; got {self.lookup_query_timeout_seconds}"
             )
         if self.grpc_server_workers < 1:
             raise ValueError(
@@ -616,7 +646,8 @@ def add_mp_server_args(
         "--no-lookup-prefetch, LOOKUP only reports the L1+L2 hit set "
         "without moving data, and RETRIEVE performs the deferred L2 load "
         "under --retrieve-load-timeout-seconds. Orthogonal to the client's "
-        "lmcache.mp.eager_prefetch timing switch.",
+        "lmcache.mp.eager_prefetch timing switch. Not supported with "
+        "--engine-type blend (CacheBlend has no query-only lookup path).",
     )
     mp_group.add_argument(
         "--retrieve-load-timeout-seconds",
@@ -627,6 +658,16 @@ def add_mp_server_args(
         "miss and the partially loaded L1 locks are released. Ignored "
         "(no deferred load exists) while lookup prefetch is enabled. "
         "Default is 30.",
+    )
+    mp_group.add_argument(
+        "--lookup-query-timeout-seconds",
+        type=float,
+        default=30.0,
+        help="Deadline (s) for one query-only LOOKUP's L2 existence probe "
+        "when --no-lookup-prefetch is set. On expiry the probe reports an "
+        "all-miss for that adapter, unpins what it pinned, and frees its "
+        "query worker. Ignored while lookup prefetch is enabled. Default "
+        "is 30.",
     )
     mp_group.add_argument(
         "--worker-registration-grace-seconds",
@@ -734,6 +775,7 @@ def parse_args_to_mp_server_config(
         kv_event_log_size=args.kv_event_log_size,
         lookup_prefetch=args.lookup_prefetch,
         retrieve_load_timeout_seconds=args.retrieve_load_timeout_seconds,
+        lookup_query_timeout_seconds=args.lookup_query_timeout_seconds,
         server_modules=parse_server_module_specs(args.server_module or []),
     )
 

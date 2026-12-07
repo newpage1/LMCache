@@ -23,6 +23,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
@@ -80,9 +81,12 @@ class _LookupQueryState:
 
     The query thread assigns ``result`` and signals ``done`` last; the
     handler thread consumes both through ``_consume_prefetch_result``.
+    ``cancel`` is set by ``end_session`` so an in-flight probe stops early
+    (reporting an all-miss) and its worker thread returns to the pool.
     """
 
     done: threading.Event = field(default_factory=threading.Event)
+    cancel: threading.Event = field(default_factory=threading.Event)
     result: PrefetchResult | None = None
 
 
@@ -166,6 +170,14 @@ class _PrefetchJob:
     # Names the ``lookup()`` branch that returned before submitting a prefetch
     # task; empty on the normal path.
     early_exit_reason: str = ""
+    # Explicit lock state, read by the END event's metadata: whether this
+    # lookup moved L2 hits into L1 (``lookup_prefetch``) and whether it
+    # holds L1 read locks on the request's behalf (``locks_held``).
+    # Early-exit and query-only jobs never move or hold anything, so both
+    # fields are False for them; metadata reads these fields directly
+    # instead of inferring lock ownership from other job state.
+    lookup_prefetch: bool = True
+    locks_held: bool = True
     # Query-only mode (``lookup_prefetch=False``): carries the background
     # existence-probe result instead of a storage-manager prefetch task.
     # No L2->L1 data movement happens at lookup time for such jobs.
@@ -199,6 +211,7 @@ class LookupModule(DiscoverableModule):
                 build_ctx.mp_config.runtime_plugin_config.extra_config,
             ),
             lookup_prefetch=build_ctx.mp_config.lookup_prefetch,
+            lookup_query_timeout_seconds=build_ctx.mp_config.lookup_query_timeout_seconds,
         )
 
     def __init__(
@@ -206,10 +219,12 @@ class LookupModule(DiscoverableModule):
         ctx: MPCacheServerContext,
         load_policy: KVLoadPolicy = _DEFAULT_LOAD_POLICY,
         lookup_prefetch: bool = True,
+        lookup_query_timeout_seconds: float = 30.0,
     ) -> None:
         self._ctx = ctx
         self._load_policy = load_policy
         self._lookup_prefetch = lookup_prefetch
+        self._lookup_query_timeout_seconds = lookup_query_timeout_seconds
         # Created iff lookup_prefetch is disabled, so on-mode behavior (and
         # its resource footprint) is exactly the baseline's.
         self._query_executor: ThreadPoolExecutor | None = (
@@ -353,10 +368,24 @@ class LookupModule(DiscoverableModule):
         # The engine-covered prefix is never looked up, so it is excluded from
         # the hit-rate denominator and reported separately.
         looked_up_tokens = requested_tokens - start_chunk * self._ctx.chunk_size
+        # Evaluate the load policy here (before the lookup identity is
+        # recorded) and persist the verdict in the session: an off-mode
+        # retrieve re-reads it instead of recomputing the policy from a
+        # request that may have changed in the meantime.
+        policy_allowed = self._load_policy.should_load(
+            KVLoadContext(
+                request_id=key.request_id,
+                model_name=model_name,
+                chunk_size=self._ctx.chunk_size,
+                num_lookup_tokens=requested_tokens,
+                request_configs=key.request_configs,
+            )
+        )
         session.begin_lookup(
             key,
             tuple(attn_desc.num_chunks_in_sw),
             lookup_prefetch_enabled=self._lookup_prefetch,
+            policy_allowed=policy_allowed,
         )
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
@@ -374,15 +403,7 @@ class LookupModule(DiscoverableModule):
             )
             return
 
-        if not self._load_policy.should_load(
-            KVLoadContext(
-                request_id=key.request_id,
-                model_name=model_name,
-                chunk_size=self._ctx.chunk_size,
-                num_lookup_tokens=requested_tokens,
-                request_configs=key.request_configs,
-            )
-        ):
+        if not policy_allowed:
             # Report a miss without prefetching: nothing is fetched from L2
             # and no read lock is taken, so the engine has nothing to release.
             # requested_tokens stays non-zero so hit-rate metrics count the
@@ -475,6 +496,8 @@ class LookupModule(DiscoverableModule):
                 model_name=model_name,
                 cache_salt=key.cache_salt,
                 query_state=query_state,
+                lookup_prefetch=self._lookup_prefetch,
+                locks_held=self._lookup_prefetch,
             )
         )
         if self._query_executor is not None:
@@ -680,6 +703,15 @@ class LookupModule(DiscoverableModule):
         Args:
             request_id: The request ID whose session should be removed.
         """
+        # Drop the lookup job first so a probe still running for this
+        # request stops early (its cancel event reports an all-miss to a
+        # state nobody will read) and its query worker returns to the
+        # pool.  A late status poll for a popped job resolves to
+        # "unknown request", the same answer a double poll gets today.
+        with self._prefetch_job_lock:
+            job = self._prefetch_jobs.pop(request_id, None)
+        if job is not None and job.query_state is not None:
+            job.query_state.cancel.set()
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_VLLM_END_SESSION,
@@ -792,6 +824,8 @@ class LookupModule(DiscoverableModule):
                 model_name=key.model_name,
                 cache_salt=key.cache_salt,
                 early_exit_reason=early_exit_reason,
+                lookup_prefetch=False,
+                locks_held=False,
             )
         )
 
@@ -882,9 +916,9 @@ class LookupModule(DiscoverableModule):
                     # Explicit lock state for this lookup: False means the
                     # reported hit set carries no lookup-time L1 read locks
                     # (query-only mode); the L2->L1 load is deferred to
-                    # RETRIEVE.
-                    "lookup_prefetch": job.query_state is None,
-                    "lookup_locks_held": job.query_state is None,
+                    # RETRIEVE.  Early-exit jobs report False for both.
+                    "lookup_prefetch": job.lookup_prefetch,
+                    "lookup_locks_held": job.locks_held,
                     "early_exit_reason": job.early_exit_reason,
                     "model_name": job.model_name,
                     "cache_salt": job.cache_salt,
@@ -911,9 +945,10 @@ class LookupModule(DiscoverableModule):
         range it transfers.  Any failure degrades to an all-miss result so
         the job still resolves and the engine recomputes.
 
-        Runs on the query executor, never on a handler thread.  A lookup
-        task that never completes blocks this worker thread, matching the
-        on-mode request that would equally never finish on the controller.
+        Runs on the query executor, never on a handler thread.  Each L2
+        probe waits at most ``lookup_query_timeout_seconds``, so an
+        adapter that never completes costs one deadline instead of a
+        permanently stuck worker thread.
 
         Args:
             spec: The task spec built by ``lookup()``.
@@ -923,7 +958,7 @@ class LookupModule(DiscoverableModule):
         num_rows = len(spec.key_groups)
         num_cols = spec.group_size
         try:
-            l1_found, l2_found = self._probe_storages(spec)
+            l1_found, l2_found = self._probe_storages(spec, state)
             result = self._scatter_query_result(l1_found, l2_found, num_rows, num_cols)
         except Exception:
             logger.exception(
@@ -934,18 +969,24 @@ class LookupModule(DiscoverableModule):
         state.result = result
         state.done.set()
 
-    def _probe_storages(self, spec: PrefetchTaskSpec) -> tuple[Bitmap, Bitmap]:
+    def _probe_storages(
+        self, spec: PrefetchTaskSpec, state: _LookupQueryState
+    ) -> tuple[Bitmap, Bitmap]:
         """Probe L1 managers and L2 adapters for ``spec``'s keys.
 
         Takes only transient locks: L1 read reservations are finished on
         the same key set in a ``finally``, and each adapter's L2 lookup
-        locks are unlocked as soon as its bitmap returns.  Memory-tag
-        filters are not applied because ``lookup()`` always submits
-        tag-less specs (every manager and active adapter participates),
-        exactly as the on-mode submit does today.
+        locks are unlocked as soon as its bitmap returns (also in a
+        ``finally``, so a probe failure between pinning and unlocking
+        cannot leak pins past the lease TTL).  Memory-tag filters are not
+        applied because ``lookup()`` always submits tag-less specs (every
+        manager and active adapter participates), exactly as the on-mode
+        submit does today.
 
         Args:
             spec: The lookup task spec.
+            state: The query's state; its cancel event aborts in-flight
+                L2 probes (each treated as an all-miss).
 
         Returns:
             ``(l1_found, l2_found)`` flat bitmaps indexed in flattened
@@ -956,7 +997,7 @@ class LookupModule(DiscoverableModule):
         l1_found = Bitmap(len(flattened))
         l2_found = Bitmap(len(flattened))
 
-        for manager in self._ctx.storage_manager.l1_managers:
+        for manager in self._ctx.storage_manager.l1_managers():
             locked_keys: list[ObjectKey] = []
             try:
                 results = manager.reserve_read(flattened, spec.num_kv_readers)
@@ -971,25 +1012,76 @@ class LookupModule(DiscoverableModule):
                 if locked_keys:
                     manager.finish_read(locked_keys, spec.num_kv_readers)
 
-        for _desc, adapter in self._ctx.storage_manager.l2_adapters:
-            task_id = adapter.submit_lookup_and_lock_task(
-                flattened, spec.group_layout_descs
-            )
-            result_bitmap: Bitmap | None = None
-            while result_bitmap is None:
-                result_bitmap = adapter.query_lookup_and_lock_result(task_id)
-                if result_bitmap is None:
-                    time.sleep(_LOOKUP_QUERY_POLL_SECONDS)
+        for _desc, adapter in self._ctx.storage_manager.l2_adapters():
             pinned_keys: list[ObjectKey] = []
-            for i, key in enumerate(flattened):
-                if result_bitmap.test(i):
-                    pinned_keys.append(key)
-                    if not l1_found.test(i):
-                        l2_found.set(i)
-            if pinned_keys:
-                adapter.submit_unlock(pinned_keys)
+            try:
+                task_id = adapter.submit_lookup_and_lock_task(
+                    flattened, spec.group_layout_descs
+                )
+                result_bitmap = self._await_lookup_result(adapter, task_id, state)
+                if result_bitmap is not None:
+                    for i, key in enumerate(flattened):
+                        if result_bitmap.test(i):
+                            pinned_keys.append(key)
+                            if not l1_found.test(i):
+                                l2_found.set(i)
+            finally:
+                # Unlock whatever this probe pinned, even when the bitmap
+                # arrived and then something failed before returning:
+                # a pin left behind blocks L2 eviction until the lease
+                # TTL, which is a backstop, not the release path.
+                if pinned_keys:
+                    try:
+                        adapter.submit_unlock(pinned_keys)
+                    except Exception:
+                        logger.error(
+                            "L2 probe unlock failed for %d pinned keys; "
+                            "the adapter's lease TTL is the backstop",
+                            len(pinned_keys),
+                        )
 
         return l1_found, l2_found
+
+    def _await_lookup_result(
+        self,
+        adapter: L2AdapterInterface,
+        task_id: int,
+        state: _LookupQueryState,
+    ) -> Bitmap | None:
+        """Wait for one L2 lookup task under the query deadline.
+
+        Args:
+            adapter: The adapter the task was submitted to.
+            task_id: The submitted task's id.
+            state: The query's state; its cancel event aborts the wait.
+
+        Returns:
+            The task's result bitmap, or ``None`` when the query deadline
+            passed or the lookup was cancelled (both are treated as an
+            all-miss for this adapter, and the worker thread returns to
+            the pool).
+        """
+        deadline = time.monotonic() + self._lookup_query_timeout_seconds
+        while True:
+            if state.cancel.is_set():
+                logger.warning(
+                    "L2 lookup probe cancelled (task %d); reporting an "
+                    "all-miss for this adapter",
+                    task_id,
+                )
+                return None
+            result = adapter.query_lookup_and_lock_result(task_id)
+            if result is not None:
+                return result
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "L2 lookup probe timed out after %.1fs (task %d); "
+                    "reporting an all-miss for this adapter",
+                    self._lookup_query_timeout_seconds,
+                    task_id,
+                )
+                return None
+            time.sleep(_LOOKUP_QUERY_POLL_SECONDS)
 
     def _scatter_query_result(
         self,

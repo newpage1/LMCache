@@ -154,6 +154,7 @@ class TransferStrategy(abc.ABC):
         resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
+        released_keys: list[ObjectKey] | None = None,
     ) -> PrepareRetrieveResponse:
         """Prepare source resources for a retrieve request.
 
@@ -167,6 +168,11 @@ class TransferStrategy(abc.ABC):
             group_first_chunk: Per group, the chunk position of
                 ``group_keys[g][0]`` within the request (non-zero when a
                 window drops leading chunks); empty means all zero.
+            released_keys: Optional accumulator. When given, every L1 read
+                lock this call releases is appended to it, so a caller that
+                owns a larger lock set (a query-only RETRIEVE's deferred
+                load) can release exactly the remainder on failure instead
+                of double-releasing what the strategy already finished.
 
         Returns:
             Transport-specific retrieve preparation response.
@@ -382,6 +388,7 @@ class InlineTransferStrategy(TransferStrategy):
         resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
+        released_keys: list[ObjectKey] | None = None,
     ) -> PrepareRetrieveResponse:
         """Read prefetched objects and return a typed inline tensor payload.
 
@@ -389,6 +396,10 @@ class InlineTransferStrategy(TransferStrategy):
         responses, including one group, carry a group-major envelope with each
         group's absolute chunk positions, and are all-or-nothing: a retrieve
         is a miss unless EVERY group has every chunk of its in-window suffix.
+
+        ``released_keys``, when given, collects every key whose L1 read lock
+        this call released (per-group ``finally``), so the caller can release
+        the rest of a deferred load on failure without a double release.
         """
         grouped = group_keys is not None
         if group_keys is None:
@@ -425,6 +436,8 @@ class InlineTransferStrategy(TransferStrategy):
                     self._storage_manager.finish_read_prefetched(
                         prefetched_keys, l1_owners=owners
                     )
+                    if released_keys is not None:
+                        released_keys.extend(prefetched_keys)
 
         if grouped:
             firsts = list(group_first_chunk) or [0] * len(group_keys)
@@ -613,6 +626,7 @@ class ShmTransferStrategy(TransferStrategy):
         resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
+        released_keys: list[ObjectKey] | None = None,
     ) -> PrepareRetrieveResponse:
         """Read SHM objects and return slot descriptors for worker access.
 
@@ -625,6 +639,9 @@ class ShmTransferStrategy(TransferStrategy):
                 key; grouped-protocol responses report ``group_ids`` and
                 absolute ``chunk_indices`` parallel to ``slots``, even for
                 one group.
+            released_keys: Optional accumulator receiving every key this call
+                released on a miss, so the caller can release the remainder
+                of a deferred load without a double release.
         """
         grouped = group_keys is not None
         if group_keys is None:
@@ -639,6 +656,8 @@ class ShmTransferStrategy(TransferStrategy):
         def _miss() -> PrepareRetrieveResponse:
             if all_prefetched:
                 self._storage_manager.finish_read_prefetched(all_prefetched)
+                if released_keys is not None:
+                    released_keys.extend(all_prefetched)
             return PrepareRetrieveResponse(success=False, data=b"", context={})
 
         for gid, g_keys in enumerate(group_keys):

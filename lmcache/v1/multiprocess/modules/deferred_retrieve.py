@@ -95,12 +95,33 @@ class DeferredRetrieveLoader:
 
         Returns:
             The L1 read-lock owners for every required key on full success,
-            or ``None`` on partial coverage, timeout, or error (all locks
-            taken are released or handed to the drain thread).
+            or ``None`` on partial coverage, timeout, authorization denial
+            (query-only mode off, policy denial, or a superseded lookup),
+            or error (all locks taken are released or handed to the drain
+            thread).
         """
         required = _required_keys(obj_keys_per_obj_group, group_windows)
         if not required:
             # No in-window keys: nothing can be served, so a miss.
+            return None
+
+        # A deferred load may only run for the lookup this retrieve came
+        # from: query-only mode, policy allowed, and the retrieve range
+        # inside the lookup's range.  The returned lookup generation is
+        # validated again at adoption time, so a lookup that superseded
+        # this one invalidates the load after it completes.
+        session = self._ctx.session_manager.get(key.request_id)
+        authorization = (
+            session.authorize_deferred_load(key) if session is not None else None
+        )
+        if authorization is None:
+            logger.info(
+                "Deferred L2 load for request %s (instance %d) is not "
+                "authorized (lookup superseded, policy denied, or lookup "
+                "prefetch enabled); reporting a miss without loading",
+                key.request_id,
+                instance_id,
+            )
             return None
 
         # One row per (object group, kv rank); the key is worker-scoped, so
@@ -175,7 +196,21 @@ class DeferredRetrieveLoader:
                 )
                 self._release_owners(owners)
                 return None
-            session.adopt_deferred_load_owners(instance_id, key, owners)
+            if not session.adopt_deferred_load_owners(
+                instance_id, key, owners, authorization
+            ):
+                # The lookup was superseded while the load ran: these
+                # locks serve a stale hit set, so release them and let
+                # the engine recompute the range.
+                logger.warning(
+                    "Deferred L2 load for request %s (instance %d) raced a "
+                    "newer lookup; releasing %d locks",
+                    key.request_id,
+                    instance_id,
+                    len(owners),
+                )
+                self._release_owners(owners)
+                return None
             logger.info(
                 "Deferred L2 load for request %s (instance %d) locked %d keys in L1",
                 key.request_id,
