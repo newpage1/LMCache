@@ -969,15 +969,21 @@ class LookupModule(DiscoverableModule):
         Args:
             request_id: The request ID whose session should be removed.
         """
-        # Drop the lookup job first so a probe still running for this
-        # request stops early (its cancel event reports an all-miss to a
-        # state nobody will read) and its query worker returns to the
-        # pool.  A late status poll for a popped job resolves to
-        # "unknown request", the same answer a double poll gets today.
+        # Drop a query-only probe's job so it stops early (its cancel event
+        # reports an all-miss to a state nobody will read) and its query
+        # worker returns to the pool.  A late status poll for a popped job
+        # resolves to "unknown request", the same answer a double poll gets
+        # today.  An on-mode job owns a real prefetch task and its retained
+        # read locks: it must stay registered so the session's destroy
+        # listener (_release_unconsumed_lookup) abandons the task and releases
+        # those locks, which popping here would strand until the TTL.
         with self._prefetch_job_lock:
-            job = self._prefetch_jobs.pop(request_id, None)
-        if job is not None and job.query_state is not None:
-            job.query_state.cancel.set()
+            job = self._prefetch_jobs.get(request_id)
+            query_state = None if job is None else job.query_state
+            if query_state is not None:
+                del self._prefetch_jobs[request_id]
+        if query_state is not None:
+            query_state.cancel.set()
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_VLLM_END_SESSION,
