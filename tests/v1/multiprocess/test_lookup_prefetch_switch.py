@@ -285,7 +285,7 @@ def test_on_mode_lookup_still_submits_prefetch_task() -> None:
 
 
 def test_off_mode_lookup_resolves_hit_set_from_probe() -> None:
-    """The query-only probe reports the L1+L2 hit set without prefetching."""
+    """The query-only probe reports the L1+L2 hit set and retains its pins."""
     n_chunks = 4
     ctx = _lookup_ctx(n_chunks)
 
@@ -330,14 +330,15 @@ def test_off_mode_lookup_resolves_hit_set_from_probe() -> None:
     assert module.wait_prefetch_status("r", 5) == n_chunks * CHUNK_SIZE
     module.close()
 
-    probe_keys = probe_calls[0]
-    # The transient L1 probe lock is released on exactly the hit keys.
-    assert finished == [probe_keys[:L1_HIT_CHUNKS]]
-    # The L2 lookup lock is released on exactly the L2-only keys.
-    assert unlocked == [probe_keys[L1_HIT_CHUNKS:]]
+    # The probe's pins stay held: the RETRIEVE that consumes the hit set
+    # releases them (L1 reservation kept, no L2 unlock yet).
+    assert finished == []
+    assert unlocked == []
+    session = ctx.session_manager.get_or_create.return_value
+    session_retain = ctx.session_manager.get.return_value
+    session_retain.record_lookup_pins.assert_called_once()
     # No prefetch task ever moved data.
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    session = ctx.session_manager.get_or_create.return_value
     session.record_prefetch_result.assert_called_once()
     hit_chunks = session.record_prefetch_result.call_args.args[0]
     assert hit_chunks == n_chunks
@@ -410,12 +411,12 @@ def test_probe_unlocks_pins_when_reading_the_bitmap_fails() -> None:
 def test_probe_unlock_failure_is_logged_not_raised(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failing unlock is logged at error level; the probe result survives."""
+    """A failing unlock during probe cleanup is logged; the result degrades."""
     ctx = _lookup_ctx(4)
     ctx.storage_manager.set_l1_managers([])
     adapter = MagicMock()
     adapter.submit_lookup_and_lock_task.return_value = 11
-    adapter.query_lookup_and_lock_result.return_value = _bitmap(4, 0)
+    adapter.query_lookup_and_lock_result.return_value = _ExplodingBitmap(1)
     adapter.submit_unlock.side_effect = RuntimeError("unlock down")
     ctx.storage_manager.set_l2_adapters([(MagicMock(), adapter)])
 
@@ -427,7 +428,7 @@ def test_probe_unlock_failure_is_logged_not_raised(
     module = LookupModule(ctx, lookup_prefetch=False)
     try:
         module.lookup(_make_key(4), 1)
-        assert module.wait_prefetch_status("r", 5) == CHUNK_SIZE
+        assert module.wait_prefetch_status("r", 5) == 0
     finally:
         module.close()
         lookup_logger.removeHandler(caplog.handler)
@@ -1205,8 +1206,9 @@ def test_off_mode_probe_reports_real_l1_and_l2_hits(
     """Query-only lookup against a real StorageManager finds L1 and L2 hits.
 
     The reported hit set is the sum of a real L1 read reservation and an
-    L2 adapter's lookup bitmap; neither path may leave a lock behind and
-    nothing may be submitted for prefetch.
+    L2 adapter's lookup bitmap; the probe retains both pins on the session
+    until the request ends (END_SESSION releases them), and nothing is
+    submitted for prefetch.
     """
     import json
 
@@ -1262,12 +1264,21 @@ def test_off_mode_probe_reports_real_l1_and_l2_hits(
         ctx.layout_desc_registry.find.return_value = layout
         ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: layout}
         ctx.layout_desc_registry.find_attn_desc.return_value = attn_desc
+        # A real session: the probe records its retained pins on it, and
+        # END_SESSION must claim and release them.
+        session = Session(request_id="r", hasher=TokenHasher())
+        ctx.session_manager.get_or_create.return_value = session
+        ctx.session_manager.get.return_value = session
         module = LookupModule(ctx, lookup_prefetch=False)
         module.lookup(key, 1)
 
         assert module.wait_prefetch_status("r", 5) == n_chunks * CHUNK_SIZE
         ctx.storage_manager.submit_prefetch_task.assert_not_called()
-        adapter.submit_unlock.assert_called_once()
+        # Pins retained: no unlock before the request ends, and the L1
+        # read reservation is still held.
+        adapter.submit_unlock.assert_not_called()
+        statuses = storage.report_status()["l1_managers"]
+        assert all(status["read_locked_count"] == 1 for status in statuses.values())
 
         metadata = _end_metadata(ctx)
         assert metadata["found_count"] == n_chunks
@@ -1275,7 +1286,12 @@ def test_off_mode_probe_reports_real_l1_and_l2_hits(
         assert metadata["l2_hit_keys"] == 1
         assert metadata["lookup_locks_held"] is False
 
-        # The probe's transient L1 reservation must be released again.
+        # The session's destroy listener claims the retained pins: the L1
+        # reservation and the L2 pin are both released exactly once.  (The
+        # mock session manager has no real listener wiring, so invoke the
+        # listener the way the real manager would on session teardown.)
+        module._release_unconsumed_lookup(session)
+        adapter.submit_unlock.assert_called_once()
         statuses = storage.report_status()["l1_managers"]
         assert all(status["read_locked_count"] == 0 for status in statuses.values())
         assert storage.memcheck()

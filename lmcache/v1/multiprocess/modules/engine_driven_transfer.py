@@ -464,6 +464,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if session is None:
             # Without the session there is no ownership record to adopt
             # the load's locks into, so a miss is the only safe answer.
+            # The pins the lookup retained died with the session's own
+            # release paths; nothing else to release here.
             logger.warning(
                 "PREPARE_RETRIEVE for request %s in query-only mode "
                 "without a lookup session; reporting a miss",
@@ -474,6 +476,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             entry.model_name, entry.world_size
         )
         if not group_layout_descs:
+            # The retrieve returns before claiming the lookup's retained
+            # pins, so release them here: no later load will.
+            self._deferred_loader.release_lookup_pins(key.request_id)
             logger.error(
                 "No group layout descs for model %s world size %d; "
                 "cannot defer-load request %s",
@@ -490,6 +495,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             obj_keys_per_obj_group = [self._resolve_single_group_obj_keys(key)]
             group_windows = [FULL_ATTENTION_WINDOW_CHUNKS]
         if any(g not in group_layout_descs for g in range(len(obj_keys_per_obj_group))):
+            # Same as the missing-descs exit above: this retrieve returns
+            # without claiming the pins, so release them here.
+            self._deferred_loader.release_lookup_pins(key.request_id)
             logger.error(
                 "Group layout descs %s do not cover every object group of "
                 "request %s; cannot defer-load",

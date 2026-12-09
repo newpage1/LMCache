@@ -29,6 +29,31 @@ logger = init_logger(__name__)
 
 
 @dataclass
+class RetainedLookupPins:
+    """Pins a query-only LOOKUP retains until its RETRIEVE consumes them.
+
+    With ``lookup_prefetch=False`` the lookup reports the L1/L2 hit set it
+    probed; retaining the probe's pins (metadata-only, no data movement)
+    keeps that hit set valid until the request's RETRIEVE claims it.  L1
+    entries map each manager's id to the keys it reserved together with
+    their read-lock counts; L2 entries map an adapter's index in
+    ``StorageManager.l2_adapters()`` order to the keys its lookup task
+    pinned.
+
+    Attributes:
+        l1_pins: Manager id -> (object key -> reserved read-lock count).
+        l2_pins: Adapter index -> pinned object keys.
+    """
+
+    l1_pins: dict[int, dict[ObjectKey, int]] = field(default_factory=dict)
+    l2_pins: dict[int, list[ObjectKey]] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        """Return whether any pin is held."""
+        return bool(self.l1_pins or self.l2_pins)
+
+
+@dataclass
 class Session:
     """Tracks accumulated token IDs and computed chunk hashes for a request.
 
@@ -73,6 +98,15 @@ class Session:
     _deferred_loads: dict[int, tuple[IPCCacheServerKey, dict[ObjectKey, int]]] = field(
         default_factory=dict, repr=False
     )
+    # Pins the current query-only lookup retained on behalf of the request
+    # (see RetainedLookupPins), released once by the RETRIEVE that claims
+    # them, or by the abandon/destroy paths of a request that never
+    # retrieves.  ``_lookup_pins_sealed`` keeps a late producer from
+    # recording pins after a consumer already claimed (or rejected) them.
+    _retained_lookup_pins: Optional[RetainedLookupPins] = field(
+        default=None, repr=False
+    )
+    _lookup_pins_sealed: bool = field(default=False, repr=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lookup_generation: int = field(default=0, repr=False)
     _failed_retrieve_releases: set[tuple[int, int, int, int, int]] = field(
@@ -258,14 +292,21 @@ class Session:
     ) -> list[dict[ObjectKey, int]]:
         """Record a new lookup and reset its per-lookup release state.
 
+        Any pins the previous query-only lookup retained were claimed by
+        the caller before this call (``claim_lookup_pins``): this retry
+        supersedes them, because the RETRIEVE that would have consumed the
+        old hit set never arrives.
+
         Args:
             key: The lookup key that identifies the request context.
             group_windows: Number of retained sliding-window chunks per
                 attention layer group.
             lookup_prefetch_enabled: Whether this lookup prefetches L2 hits
                 into L1 (True) or only queries hit locations (False).  When
-                False the session holds no lookup-time L1 read locks, and
-                lock-release paths must skip this lookup's results.
+                False the session holds no lookup-time L1 read locks of the
+                prefetch kind, and those release paths skip this lookup's
+                results; the probe pins the lookup retained are tracked
+                separately via :meth:`record_lookup_pins`.
             policy_allowed: Whether the load policy allows this lookup's
                 key set to be loaded at RETRIEVE time.  Persisted so the
                 deferred load does not recompute the verdict.
@@ -289,7 +330,53 @@ class Session:
             self._failed_retrieve_releases.clear()
             self._prefetch_owners.clear()
             self._deferred_loads.clear()
+            self._retained_lookup_pins = None
+            self._lookup_pins_sealed = False
             return stale_owners
+
+    @property
+    def lookup_generation(self) -> int:
+        """The generation of the current lookup (increments per LOOKUP)."""
+        with self._lock:
+            return self._lookup_generation
+
+    def record_lookup_pins(
+        self, pins: RetainedLookupPins, lookup_generation: int
+    ) -> bool:
+        """Record the pins the current query-only lookup retained.
+
+        Args:
+            pins: The probe pins to hold until the request's RETRIEVE.
+            lookup_generation: The lookup generation the pins belong to,
+                from the moment the probe was submitted.
+
+        Returns:
+            True when the pins were recorded.  False when they are stale
+            (a newer LOOKUP superseded this one, or a consumer already
+            claimed the record): the caller must release the pins itself.
+        """
+        with self._lock:
+            if lookup_generation != self._lookup_generation or self._lookup_pins_sealed:
+                return False
+            self._retained_lookup_pins = pins
+            return True
+
+    def claim_lookup_pins(self) -> Optional[RetainedLookupPins]:
+        """Claim the current lookup's retained pins, exactly once.
+
+        Claiming seals the record: the first caller gets the pins and every
+        later call returns ``None``, which makes the RETRIEVE/abandon
+        release paths idempotent without extra bookkeeping.
+
+        Returns:
+            The retained pins to release, or ``None`` when none were
+            recorded for the current lookup or they were already claimed.
+        """
+        with self._lock:
+            pins = self._retained_lookup_pins
+            self._retained_lookup_pins = None
+            self._lookup_pins_sealed = True
+            return pins
 
     def record_prefetch_result(
         self,

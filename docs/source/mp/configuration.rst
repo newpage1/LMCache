@@ -259,13 +259,16 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Whether ``LOOKUP`` prefetches the L2 hits into L1 (the default,
        legacy behavior) or only queries the hit set. With
        ``--no-lookup-prefetch``, ``LOOKUP`` reports the same hit
-       locations without moving any data or holding any L1 read locks;
-       the L2 hits are loaded into L1 during ``RETRIEVE``
-       (server-driven transfer) or ``PREPARE_RETRIEVE`` (engine-driven
-       transfer) instead, and the retrieve reports a miss if that load
-       fails or times out. Not supported with ``--engine-type blend``
-       (CacheBlend has no query-only lookup path). See
-       `Lookup prefetch switch`_ below.
+       locations without moving any data: it pins the hits it probes
+       (L1 read reservations and L2 lookup pins -- metadata only, no
+       bytes are transferred) and holds those pins until the request's
+       ``RETRIEVE`` consumes the hit set, so the reported hit stays
+       evictable-proof in the interim; the L2 hits are loaded into L1
+       during ``RETRIEVE`` (server-driven transfer) or
+       ``PREPARE_RETRIEVE`` (engine-driven transfer) instead, and the
+       retrieve reports a miss if that load fails or times out. Not
+       supported with ``--engine-type blend`` (CacheBlend has no
+       query-only lookup path). See `Lookup prefetch switch`_ below.
    * - ``--retrieve-load-timeout-seconds``
      - ``30.0``
      - Only used with ``--no-lookup-prefetch``: per-request deadline
@@ -322,13 +325,19 @@ byte: hit counts, lock lifetimes, and lookup events are unchanged.
 
 **Off (``--no-lookup-prefetch``).** ``LOOKUP`` reports the same hit
 locations it would otherwise prefetch, but moves no data: it probes L1
-with a transient read lock, queries each L2 adapter, releases both
-immediately, and reports the union as the hit set
+with a read reservation, queries each L2 adapter, and **retains** both
+pins until the request's ``RETRIEVE`` claims them (a metadata lock, not a
+data transfer), so the hit set the lookup reports stays valid until it
+is consumed
 (``MP_LOOKUP_PREFETCH_END`` carries ``lookup_prefetch: False``
-metadata).  The reported hit count can therefore exceed the number of
+metadata).  Pins are released exactly once: by the ``RETREVE`` load
+that consumed them (on success, failure, or timeout alike), by a
+retried ``LOOKUP`` that supersedes them, by ``FREE_LOOKUP_LOCKS`` when
+the engine gives the hit set up, or by session teardown / expiry.
+The reported hit count can still exceed the number of
 chunks a later ``RETRIEVE`` actually serves: the report is a hit
-*location* set, not a promise that the data will still be servable
-(a failed deferred load turns that retrieve into a miss).  The actual
+*location* set, and a failed deferred load still turns that retrieve
+into a miss.  The actual
 L2-to-L1 load happens in the retrieve phase:
 
 - server-driven transfer (``--supported-transfer-mode lmcache_driven``):

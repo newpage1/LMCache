@@ -33,6 +33,7 @@ from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     check_chunk_hash_key,
     finish_lookup_read,
+    release_retained_lookup_pins,
 )
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -46,7 +47,7 @@ from lmcache.v1.multiprocess.kv_load_policy import (
     create_kv_load_policy,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.multiprocess.session import Session
+from lmcache.v1.multiprocess.session import RetainedLookupPins, Session
 
 logger = init_logger(__name__)
 
@@ -97,6 +98,9 @@ class _LookupQueryState:
     done: threading.Event = field(default_factory=threading.Event)
     cancel: threading.Event = field(default_factory=threading.Event)
     result: PrefetchResult | None = None
+    lookup_generation: int = 0
+    """Generation of the lookup that submitted this query, used to record
+    the probe's retained pins only while that lookup is still current."""
 
 
 def _key_chunk_hashes(
@@ -317,9 +321,12 @@ class _PrefetchJob:
     # Explicit lock state, read by the END event's metadata: whether this
     # lookup moved L2 hits into L1 (``lookup_prefetch``) and whether it
     # holds L1 read locks on the request's behalf (``locks_held``).
-    # Early-exit and query-only jobs never move or hold anything, so both
-    # fields are False for them; metadata reads these fields directly
-    # instead of inferring lock ownership from other job state.
+    # Early-exit jobs never move or hold anything, so both fields are
+    # False for them; metadata reads these fields directly instead of
+    # inferring lock ownership from other job state.  Query-only jobs do
+    # not move data either; the pins they retain instead are tracked on
+    # the session (``record_lookup_pins``) and released by RETRIEVE,
+    # not by the prefetch lock-release paths this flag gates.
     lookup_prefetch: bool = True
     locks_held: bool = True
     # Query-only mode (``lookup_prefetch=False``): carries the background
@@ -577,6 +584,11 @@ class LookupModule(DiscoverableModule):
                 request_configs=key.request_configs,
             )
         )
+        # Claim the previous lookup's retained pins before its identity is
+        # replaced: the RETRIEVE that would have consumed them never
+        # arrives, so the retry releases them (exactly like the stale
+        # deferred-load owners below).
+        stale_pins = session.claim_lookup_pins()
         stale_deferred_owners = session.begin_lookup(
             key,
             tuple(attn_desc.num_chunks_in_sw),
@@ -585,6 +597,8 @@ class LookupModule(DiscoverableModule):
         )
         if stale_deferred_owners:
             self._release_stale_deferred_loads(stale_deferred_owners)
+        if stale_pins is not None:
+            self._release_retained_pins(stale_pins)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
             model_name, world_size
@@ -704,17 +718,19 @@ class LookupModule(DiscoverableModule):
             query_state = None
         else:
             # Query-only mode: no prefetch task is submitted, so no data
-            # moves and no L1 read locks are taken on the request's behalf.
-            # The -1 handle mirrors the early-exit jobs: the storage manager
-            # is never consulted for this job (the query_state branch below
-            # comes first), the handle only satisfies the job record.
+            # moves; the probe below pins the hits it reports (metadata
+            # only) and the session retains those pins until the request's
+            # RETRIEVE consumes them. The -1 handle mirrors the early-exit
+            # jobs: the storage manager is never consulted for this job
+            # (the query_state branch below comes first), the handle only
+            # satisfies the job record.
             handle = PrefetchHandle(
                 prefetch_request_id=-1,
                 external_request_id=key.request_id,
                 total_requested_keys=0,
                 submit_time=time.monotonic(),
             )
-            query_state = _LookupQueryState()
+            query_state = _LookupQueryState(lookup_generation=session.lookup_generation)
         self._register_prefetch_job(
             _PrefetchJob(
                 handle=handle,
@@ -870,12 +886,15 @@ class LookupModule(DiscoverableModule):
         )
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         if not session.lookup_prefetch_enabled:
-            # Query-only mode: the lookup took no L1 read locks and moved
-            # no data, so there is nothing to release — not even the
-            # abandoned-lookup ranges, which never locked anything either.
-            # Reporting ``prefetch_locked_gids`` as empty would instead
-            # claim "nothing locked" while the hit set still resolves, so
-            # the explicit flag is the source of truth here.
+            # Query-only mode: the lookup moved no data, but it retained
+            # its probe pins until the request's RETRIEVE.  FREE_LOOKUP
+            # LOCKS gives the reported hit set up (the engine recomputes),
+            # so the pins have no consumer left: claim them (once) and
+            # release.  The abandoned-lookup ranges still release nothing:
+            # a query-only lookup never locked ranges.
+            pins = session.claim_lookup_pins()
+            if pins is not None:
+                self._release_retained_pins(pins)
             logger.info(
                 "free_lookup_locks for request %s skipped: lookup ran with "
                 "lookup_prefetch disabled",
@@ -1356,10 +1375,13 @@ class LookupModule(DiscoverableModule):
 
     def _release_unconsumed_lookup(self, session: Session) -> None:
         """Drop the destroyed session's lookup job if its result was never
-        queried, and release the read locks it retained.
+        queried, and release the read locks and probe pins it retained.
 
         A queried lookup has no job left: the retrieve or FREE_LOOKUP_LOCKS
-        releases it, and releasing here too could strip another reader's lock.
+        releases it, and releasing here too could strip another reader's
+        lock.  Retained probe pins are claimed, so the retrieve or another
+        release that already consumed them gets ``None`` here and this
+        releases nothing.
 
         Raises:
             ValueError: If locks are handed back but the session has no
@@ -1367,16 +1389,17 @@ class LookupModule(DiscoverableModule):
         """
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.pop(session.request_id, None)
-        if job is None:
-            return
-        l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
-        if not l1_owners:
-            return
-        if session.lookup_ipc_key is None:
-            raise ValueError(f"Session {session.request_id} has no lookup key")
-        finish_lookup_read(
-            self._ctx, session.lookup_ipc_key, list(l1_owners), l1_owners
-        )
+        if job is not None:
+            l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
+            if l1_owners:
+                if session.lookup_ipc_key is None:
+                    raise ValueError(f"Session {session.request_id} has no lookup key")
+                finish_lookup_read(
+                    self._ctx, session.lookup_ipc_key, list(l1_owners), l1_owners
+                )
+        pins = session.claim_lookup_pins()
+        if pins is not None:
+            self._release_retained_pins(pins)
 
     def _run_lookup_query(
         self,
@@ -1387,10 +1410,11 @@ class LookupModule(DiscoverableModule):
         """Probe L1/L2 existence for one lookup without moving any data.
 
         Mirrors the prefetch controller's hit discovery (per-manager L1
-        reserve, per-adapter L2 lookup-and-lock) but releases every lock
-        before returning: the deferred RETRIEVE load re-acquires exactly the
-        range it transfers.  Any failure degrades to an all-miss result so
-        the job still resolves and the engine recomputes.
+        reserve, per-adapter L2 lookup-and-lock) and retains every pin it
+        takes on the session until the request's RETRIEVE claims them, so
+        the hit set the lookup reports survives until it is consumed.  Any
+        failure degrades to an all-miss result so the job still resolves
+        and the engine recomputes (the pins already taken are released).
 
         Runs on the query executor, never on a handler thread.  Each L2
         probe waits at most ``lookup_query_timeout_seconds``, so an
@@ -1404,8 +1428,9 @@ class LookupModule(DiscoverableModule):
         """
         num_rows = len(spec.key_groups)
         num_cols = spec.group_size
+        pins = RetainedLookupPins()
         try:
-            l1_found, l2_found = self._probe_storages(spec, state, request_id)
+            l1_found, l2_found = self._probe_storages(spec, state, request_id, pins)
             result = self._scatter_query_result(l1_found, l2_found, num_rows, num_cols)
         except Exception:
             logger.exception(
@@ -1413,6 +1438,8 @@ class LookupModule(DiscoverableModule):
                 request_id,
             )
             result = _empty_query_result(num_rows, num_cols)
+        if pins:
+            self._settle_retained_pins(pins, state, request_id)
         state.result = result
         state.done.set()
 
@@ -1421,25 +1448,28 @@ class LookupModule(DiscoverableModule):
         spec: PrefetchTaskSpec,
         state: _LookupQueryState,
         request_id: str,
+        pins: RetainedLookupPins,
     ) -> tuple[Bitmap, Bitmap]:
         """Probe L1 managers and L2 adapters for ``spec``'s keys.
 
-        Takes only transient locks: L1 read reservations are finished on
-        the same key set in a ``finally``, and each adapter's L2 lookup
-        locks are unlocked as soon as its bitmap returns (also in a
-        ``finally``, so a probe failure between pinning and unlocking
-        cannot leak pins).  A probe that times out or is cancelled is handed
-        to the drain thread instead: its task may still complete and pin
-        keys, and only its own bitmap names them (see
-        ``_drain_lookup_task``).  Memory-tag filters are not applied because
-        ``lookup()`` always submits tag-less specs (every manager and active
-        adapter participates), exactly as the on-mode submit does today.
+        Every lock taken lands in ``pins`` (query-only mode never moves
+        data, but it retains these pins until the request's RETRIEVE
+        consumes the hit set they guarantee): the caller releases the
+        record when no RETRIEVE can arrive anymore.  A probe that times
+        out or is cancelled is handed to the drain thread instead: its
+        task may still complete and pin keys, and only its own bitmap
+        names them (see ``_drain_lookup_task``).  Memory-tag filters are
+        not applied because ``lookup()`` always submits tag-less specs
+        (every manager and active adapter participates), exactly as the
+        on-mode submit does today.
 
         Args:
             spec: The lookup task spec.
             state: The query's state; its cancel event aborts in-flight
                 L2 probes (each treated as an all-miss).
             request_id: The request, for logging.
+            pins: The retained-pin record the probe fills; the caller
+                records it on the session or releases it.
 
         Returns:
             ``(l1_found, l2_found)`` flat bitmaps indexed in flattened
@@ -1451,7 +1481,7 @@ class LookupModule(DiscoverableModule):
             row.object_group_id: row.layout_desc for row in spec.key_groups
         }
         # Rows carry their own read-lock count and the bitmap is indexed in
-        # flattened row-major order, so reserve and release per row.
+        # flattened row-major order, so reserve per row.
         row_slices: list[tuple[int, list[ObjectKey], int]] = []
         offset = 0
         for row in spec.key_groups:
@@ -1462,54 +1492,101 @@ class LookupModule(DiscoverableModule):
 
         for manager in self._ctx.storage_manager.l1_managers():
             for row_offset, row_keys, num_readers in row_slices:
-                locked_keys: list[ObjectKey] = []
-                try:
-                    results = manager.reserve_read(row_keys, num_readers)
-                    for i, key in enumerate(row_keys):
-                        error, _obj = results[key]
-                        if error == L1Error.SUCCESS:
-                            locked_keys.append(key)
-                            l1_found.set(row_offset + i)
-                finally:
-                    # Release the probe's reservations immediately: the
-                    # deferred RETRIEVE load takes its own locks.
-                    if locked_keys:
-                        manager.finish_read(locked_keys, num_readers)
+                # Keep the reservation: it pins the hit this lookup reports
+                # until the RETRIEVE that consumes the hit set.  A failure
+                # mid-row leaves earlier reservations in ``pins``, which the
+                # caller settles or releases.
+                manager_owners = pins.l1_pins.setdefault(manager.l1_manager_id, {})
+                results = manager.reserve_read(row_keys, num_readers)
+                for i, key in enumerate(row_keys):
+                    error, _obj = results[key]
+                    if error == L1Error.SUCCESS:
+                        manager_owners[key] = num_readers
+                        l1_found.set(row_offset + i)
 
-        for _desc, adapter in self._ctx.storage_manager.l2_adapters():
+        for adapter_index, (_desc, adapter) in enumerate(
+            self._ctx.storage_manager.l2_adapters()
+        ):
+            task_id = adapter.submit_lookup_and_lock_task(flattened, group_layout_descs)
+            result_bitmap = self._await_lookup_result(adapter, task_id, state)
+            if result_bitmap is None:
+                # The adapter may still be running the task and pin the
+                # hits when it completes.  Hand the task id to the drain
+                # thread, which becomes its only poller: a second poller
+                # could miss the single-shot bitmap and leak the pins.
+                self._abandon_lookup_task(adapter, task_id, flattened, request_id)
+                continue
             pinned_keys: list[ObjectKey] = []
             try:
-                task_id = adapter.submit_lookup_and_lock_task(
-                    flattened, group_layout_descs
+                for i, key in enumerate(flattened):
+                    if result_bitmap.test(i):
+                        pinned_keys.append(key)
+                        if not l1_found.test(i):
+                            l2_found.set(i)
+            except Exception:
+                # The failed read leaves the hit set unknown, so no RETRIEVE
+                # can consume these pins: release what the bitmap already
+                # named instead of retaining a partial promise.
+                logger.exception(
+                    "L2 probe bitmap read failed for request %s; releasing "
+                    "the keys pinned so far",
+                    request_id,
                 )
-                result_bitmap = self._await_lookup_result(adapter, task_id, state)
-                if result_bitmap is None:
-                    # The adapter may still be running the task and pin the
-                    # hits when it completes.  Hand the task id to the drain
-                    # thread, which becomes its only poller: a second poller
-                    # could miss the single-shot bitmap and leak the pins.
-                    self._abandon_lookup_task(adapter, task_id, flattened, request_id)
-                else:
-                    for i, key in enumerate(flattened):
-                        if result_bitmap.test(i):
-                            pinned_keys.append(key)
-                            if not l1_found.test(i):
-                                l2_found.set(i)
-            finally:
-                # Unlock whatever this probe pinned, even when the bitmap
-                # arrived and then something failed before returning: a pin
-                # left behind blocks L2 eviction until the adapter closes.
                 if pinned_keys:
                     try:
                         adapter.submit_unlock(pinned_keys)
                     except Exception:
-                        logger.error(
+                        logger.exception(
                             "L2 probe unlock failed for %d pinned keys; "
-                            "they stay pinned until the adapter closes",
+                            "the adapter must release them itself",
                             len(pinned_keys),
                         )
+                raise
+            # Keep the pins on the adapter that locked them (indexed like
+            # ``l2_adapters()`` lists it) until the RETRIEVE consumes the
+            # hit set; the caller releases the record when it cannot.
+            if pinned_keys:
+                pins.l2_pins[adapter_index] = pinned_keys
 
         return l1_found, l2_found
+
+    def _settle_retained_pins(
+        self,
+        pins: RetainedLookupPins,
+        state: _LookupQueryState,
+        request_id: str,
+    ) -> None:
+        """Record the probe's pins on the session, or release them.
+
+        The pins are only held for the RETRIEVE of the request this probe
+        belongs to, so a cancelled lookup (its request ended, or a retried
+        LOOKUP superseded this one) releases them immediately: recording
+        would hand them to a consumer that never comes.
+
+        Args:
+            pins: The pins the probe took for ``request_id``.
+            state: The query's state; a set ``cancel`` means the lookup's
+                consumer is gone.
+            request_id: The request, for the session lookup.
+        """
+        session = self._ctx.session_manager.get(request_id)
+        if (
+            not state.cancel.is_set()
+            and session is not None
+            and session.record_lookup_pins(pins, state.lookup_generation)
+        ):
+            return
+        self._release_retained_pins(pins)
+
+    def _release_retained_pins(self, pins: RetainedLookupPins) -> None:
+        """Release one lookup's retained pins on L1 and L2.
+
+        Args:
+            pins: The pin record to release (the caller must hold it, not
+                the session: claiming it first makes the release exactly
+                once).
+        """
+        release_retained_lookup_pins(self._ctx, pins)
 
     def _await_lookup_result(
         self,

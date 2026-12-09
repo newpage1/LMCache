@@ -9,6 +9,7 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -22,8 +23,10 @@ from lmcache.v1.distributed.config import StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
-from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.multiprocess.session import RetainedLookupPins, SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
+
+logger = init_logger(__name__)
 
 
 class ShmPoolInfo(TypedDict):
@@ -117,6 +120,64 @@ def finish_lookup_read(
         ctx.storage_manager.finish_read_prefetched(
             group_keys, read_locks=read_locks, l1_owners=l1_owners
         )
+
+
+def release_retained_lookup_pins(
+    ctx: "MPCacheServerContext",
+    pins: RetainedLookupPins,
+) -> None:
+    """Release the probe pins a query-only LOOKUP retained.
+
+    Idempotency comes from the single-claim contract: the caller obtained
+    ``pins`` from :meth:`Session.claim_lookup_pins` (or is the owner of a
+    stale record no consumer can reach), so this runs at most once per
+    lookup.  L1 reservations are finished per manager and per read-lock
+    count, mirroring how the probe reserved them; L2 pins are unlocked on
+    the adapter the probe locked them on.  Each release is independent: a
+    failure logs and leaves that pin to the read-lock TTL or the adapter's
+    close, the same backstops the other release paths rely on.
+
+    Args:
+        ctx: The server context owning the storage manager.
+        pins: The retained pin record to release.
+    """
+    for manager_id, owners in pins.l1_pins.items():
+        by_locks: dict[int, list[ObjectKey]] = {}
+        for obj_key, read_locks in owners.items():
+            by_locks.setdefault(read_locks, []).append(obj_key)
+        for read_locks, manager_keys in by_locks.items():
+            try:
+                ctx.storage_manager.finish_read_prefetched(
+                    manager_keys,
+                    read_locks=read_locks,
+                    l1_owners={obj_key: manager_id for obj_key in manager_keys},
+                )
+            except Exception:
+                logger.exception(
+                    "Releasing %d retained L1 pins of manager %d failed; "
+                    "they expire by the read-lock TTL",
+                    len(manager_keys),
+                    manager_id,
+                )
+    adapters = ctx.storage_manager.l2_adapters()
+    for adapter_index, pinned_keys in pins.l2_pins.items():
+        if adapter_index >= len(adapters):
+            logger.error(
+                "Retained L2 pins reference adapter index %d of %d; the "
+                "adapter was removed, so its pins died with it",
+                adapter_index,
+                len(adapters),
+            )
+            continue
+        try:
+            adapters[adapter_index][1].submit_unlock(pinned_keys)
+        except Exception:
+            logger.exception(
+                "Releasing %d retained L2 pins of adapter %d failed; they "
+                "stay pinned until the adapter closes",
+                len(pinned_keys),
+                adapter_index,
+            )
 
 
 def validate_shard_geometry(world_size: int, tp_replicas: int, dcp_shards: int) -> None:

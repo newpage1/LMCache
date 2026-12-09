@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deferred L2 loads for RETRIEVE when lookup prefetch is disabled.
 
-When the server runs with ``lookup_prefetch=False``, LOOKUP only reports the
-L1+L2 hit set and pins nothing.  The worker's RETRIEVE then owes the L2 -> L1
-data movement itself, and this module performs it: submit one prefetch task
-for the retrieve's in-window object groups, wait under the configured
-deadline, verify the required key set actually landed, and hand the
-resulting L1 read-lock ownership to the session so the existing read paths
-(same as the on-mode lookup-prefetch flow) can consume and release it.
+When the server runs with ``lookup_prefetch=False``, LOOKUP reports the
+L1+L2 hit set and retains the probe's pins (metadata-only: L1 read
+reservations and L2 pins, no data movement).  The worker's RETRIEVE then
+owes the L2 -> L1 data movement itself, and this module performs it: it
+claims the retained pins, submits one prefetch task for the retrieve's
+in-window object groups, waits under the configured deadline, verifies the
+required key set actually landed, and hands the resulting L1 read-lock
+ownership to the session so the existing read paths (same as the on-mode
+lookup-prefetch flow) can consume and release it.
+
+The claimed pins are released on every exit of the load: the lookup
+reported its hit set against them, and once the retrieve has run (or
+failed) no other consumer exists.
 
 Failure contract: any outcome other than a fully covered load returns
 ``None`` so the caller reports a miss and the engine recomputes -- never
@@ -32,7 +38,11 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.common.custom_types import IPCCacheServerKey
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.multiprocess.engine_context import (
+    MPCacheServerContext,
+    release_retained_lookup_pins,
+)
+from lmcache.v1.multiprocess.session import RetainedLookupPins, Session
 
 logger = init_logger(__name__)
 
@@ -78,6 +88,11 @@ class DeferredRetrieveLoader:
     ) -> dict[ObjectKey, int] | None:
         """Load the retrieve's in-window L2 hits into L1, or report a miss.
 
+        Claims the lookup's retained pins on entry and releases them on
+        every exit (success, failure, timeout, or authorization denial):
+        the lookup reported its hit set against those pins, and this
+        retrieve is the only consumer they were waiting for.
+
         Args:
             instance_id: The worker instance issuing the RETRIEVE; its
                 deferred-lock ownership is recorded under this id.
@@ -100,6 +115,69 @@ class DeferredRetrieveLoader:
             or error (all locks taken are released or handed to the drain
             thread).
         """
+        session = self._ctx.session_manager.get(key.request_id)
+        pins = session.claim_lookup_pins() if session is not None else None
+        try:
+            return self._load(
+                instance_id,
+                key,
+                group_ids,
+                obj_keys_per_obj_group,
+                group_windows,
+                group_layout_descs,
+                session,
+            )
+        finally:
+            if pins is not None:
+                self._release_pins(pins)
+
+    def release_lookup_pins(self, request_id: str) -> None:
+        """Claim and release a request's retained lookup pins outside a load.
+
+        A RETRIEVE that returns before calling :meth:`load` (no session, no
+        layout descriptors) still consumes the lookup's pins: no other
+        release path exists for them once the retrieve has given the range
+        up.  A no-op when the session or the pins are already gone.
+
+        Args:
+            request_id: The request whose lookup pins should be released.
+        """
+        session = self._ctx.session_manager.get(request_id)
+        if session is None:
+            return
+        pins = session.claim_lookup_pins()
+        if pins is not None:
+            self._release_pins(pins)
+
+    def _load(
+        self,
+        instance_id: int,
+        key: IPCCacheServerKey,
+        group_ids: list[int],
+        obj_keys_per_obj_group: list[list[ObjectKey]],
+        group_windows: list[int],
+        group_layout_descs: Mapping[int, MemoryLayoutDesc],
+        session: Session | None,
+    ) -> dict[ObjectKey, int] | None:
+        """Perform the deferred load; :meth:`load` wraps the pin release.
+
+        Args:
+            instance_id: The worker instance issuing the RETRIEVE.
+            key: The RETRIEVE key (worker-scoped, full hit range).
+            group_ids: Object group ids aligned with
+                ``obj_keys_per_obj_group``.
+            obj_keys_per_obj_group: Chunk-ordered keys per object group the
+                retrieve will read.
+            group_windows: Sliding-window size per entry, aligned with
+                ``obj_keys_per_obj_group``.
+            group_layout_descs: Layout per group id.
+            session: The session fetched by :meth:`load` before claiming
+                the pins (re-fetched after the load below).
+
+        Returns:
+            The L1 read-lock owners on full success, else ``None`` (see
+            :meth:`load`).
+        """
         required = _required_keys(obj_keys_per_obj_group, group_windows)
         if not required:
             # No in-window keys: nothing can be served, so a miss.
@@ -110,7 +188,6 @@ class DeferredRetrieveLoader:
         # inside the lookup's range.  The returned lookup generation is
         # validated again at adoption time, so a lookup that superseded
         # this one invalidates the load after it completes.
-        session = self._ctx.session_manager.get(key.request_id)
         authorization = (
             session.authorize_deferred_load(key) if session is not None else None
         )
@@ -259,6 +336,22 @@ class DeferredRetrieveLoader:
                 )
                 self._drain_thread.start()
         self._drain_queue.put((handle, request_id))
+
+    def _release_pins(self, pins: RetainedLookupPins) -> None:
+        """Release the lookup pins this load consumed.
+
+        Args:
+            pins: The pin record claimed from the request's session; the
+                single claim makes this release exactly once.
+        """
+        try:
+            release_retained_lookup_pins(self._ctx, pins)
+        except Exception:
+            logger.exception(
+                "Releasing a request's retained lookup pins failed; the "
+                "L1 pins expire by the read-lock TTL and the L2 pins stay "
+                "until the adapter closes",
+            )
 
     def _release_owners(self, owners: dict[ObjectKey, int]) -> None:
         """Release one read lock per owned key.

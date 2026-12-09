@@ -455,6 +455,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             model_name, key.world_size
         )
         if not group_layout_descs:
+            # The retrieve returns before claiming the lookup's retained
+            # pins, so release them here: no later load will.
+            self._deferred_loader.release_lookup_pins(key.request_id)
             logger.error(
                 "No group layout descs for model %s world size %d; "
                 "cannot defer-load request %s",
