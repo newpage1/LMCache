@@ -51,6 +51,8 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     RemoveAdapterOp,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    BufferOnlyPrefetchPolicy,
+    DefaultPrefetchPolicy,
     PrefetchPolicy,
     _merged_or_zeros,
 )
@@ -477,6 +479,9 @@ class InFlightPrefetchRequest:
 
     # In flight L2 operations: L2 adapter idx -> L2 task ID
     inflight_lookup_tasks: dict[int, L2TaskId] = field(default_factory=dict)
+    # Input bitmap for each compact L2 lookup, used to restore its result to
+    # the original request grid.
+    lookup_input_bitmaps: dict[int, Bitmap2D] = field(default_factory=dict)
     inflight_load_tasks: dict[int, L2TaskId] = field(default_factory=dict)
 
     # L2 adapter idx -> L1 bytes reserved for that adapter's in-flight load.
@@ -598,6 +603,10 @@ class PrefetchController(StorageControllerInterface):
             buffers being staged, lookups not yet planned, and loaded
             objects still read-locked for a request that has not consumed
             them.
+        l1_fast_path: Serve complete L1 hits on the calling thread even
+            when L2 is available.
+        trim_l1_lookup: Submit only keys absent from L1 to adapters that
+            support compact lookup requests.
     """
 
     # Singleton dispatch for the in-flight load gauges: tests may construct
@@ -615,7 +624,15 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        *,
+        l1_fast_path: bool = False,
+        trim_l1_lookup: bool = False,
     ) -> None:
+        self._l1_fast_path = l1_fast_path
+        self._trim_l1_lookup = trim_l1_lookup and type(policy) in (
+            DefaultPrefetchPolicy,
+            BufferOnlyPrefetchPolicy,
+        )
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
             for desc, mgr in zip(l1_manager_descriptors, l1_managers, strict=True)
@@ -753,7 +770,8 @@ class PrefetchController(StorageControllerInterface):
             When the spec allows no L2 adapter (an empty
             ``allowed_l2_memory_tags``), or no L2 adapter is attached, the
             request is served from L1 on the calling thread and its result
-            is queryable via query_prefetch_result once this returns.
+            is queryable via query_prefetch_result once this returns. With
+            the L1 fast path enabled, complete L1 hits also finish inline.
         """
         with self._submission_lock:
             request_id = self._next_request_id
@@ -762,12 +780,20 @@ class PrefetchController(StorageControllerInterface):
             self._requests_awaiting_result.add(request_id)
 
         allows_no_l2 = spec.allowed_l2_memory_tags == frozenset()
-        if allows_no_l2 or not self._l2_adapters:
+        l1_only = allows_no_l2 or not self._l2_adapters
+        if l1_only or self._l1_fast_path:
             request = _build_request(request_id, spec)
             self._lock_l1_keys(request)
-            self._plan_load(request, {})
-            self._finish_request(request)
-            return request_id
+            if l1_only or not _needs_l2_lookup(
+                request.key_groups,
+                request.key_states.l1_locked_keys,
+                request.fetching_policy,
+            ):
+                self._finish_request(request)
+                return request_id
+            # Waiting for L2 admission with probe locks held can keep the
+            # same request from ever acquiring staging capacity.
+            self._release_all_locks(request)
 
         with self._submission_lock:
             self._submission_queue.append((request_id, spec))
@@ -1323,15 +1349,31 @@ class PrefetchController(StorageControllerInterface):
             self._retire_request(request)
             return
 
-        # TODO(ApostaC): Here, we submit the full keys to L2 adapters.
-        # In the future, we can do `All keys - L1 hit keys` to reduce the
-        # L2 lookup overhead.
-        # However, for P2P case, this will require the storage manager to
-        # support unequal length of key groups. We left this as future refactor
-        # TODOs.
+        compact_cells = None
+        compact_keys = flattened_keys
+        l1_found = request.found_cells
+        if (
+            self._trim_l1_lookup
+            and 0 < l1_found.popcount() < len(flattened_keys)
+            and any(
+                adapter.supports_partial_lookup()
+                for adapter in active_adapters.values()
+            )
+        ):
+            # Both built-in planners choose pinned L1 cells before L2.
+            compact_cells = l1_found.ones_like() - l1_found
+            compact_keys = _gather_keys(request.key_groups, compact_cells)
+
+        submitted_keys = compact_keys
         for adapter_idx, adapter in active_adapters.items():
+            lookup_keys = flattened_keys
+            if compact_cells is not None and adapter.supports_partial_lookup():
+                lookup_keys = compact_keys
+                request.lookup_input_bitmaps[adapter_idx] = compact_cells
+            else:
+                submitted_keys = flattened_keys
             task_id = adapter.submit_lookup_and_lock_task(
-                flattened_keys, spec.group_layout_descs
+                lookup_keys, spec.group_layout_descs
             )
             request.inflight_lookup_tasks[adapter_idx] = task_id
 
@@ -1340,9 +1382,9 @@ class PrefetchController(StorageControllerInterface):
                 event_type=EventType.L2_PREFETCH_LOOKUP_SUBMITTED,
                 metadata={
                     "request_id": request_id,
-                    "key_count": len(flattened_keys),
+                    "key_count": len(submitted_keys),
                     "adapter_count": len(request.inflight_lookup_tasks),
-                    "key_count_per_salt": Counter(k.cache_salt for k in flattened_keys),
+                    "key_count_per_salt": Counter(k.cache_salt for k in submitted_keys),
                 },
             )
         )
@@ -1467,12 +1509,13 @@ class PrefetchController(StorageControllerInterface):
             if result is None:
                 continue
 
-            # Update the l2 locked key states
-            # NOTE: since we do full global bitmap for L2 load, we use
-            # _scatter_bitmaps_full_global instead of _scatter_bitmaps here.
-            # Will be changed in the future after we implemented partial L2
-            # lookup.
-            l2_found_bitmap = _scatter_bitmaps_full_global(result, num_rows, num_cols)
+            lookup_cells = request.lookup_input_bitmaps.pop(adapter_idx, None)
+            if lookup_cells is None:
+                l2_found_bitmap = _scatter_bitmaps_full_global(
+                    result, num_rows, num_cols
+                )
+            else:
+                l2_found_bitmap = _scatter_bitmaps(lookup_cells, result)
             request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
             request.found_cells += l2_found_bitmap
 

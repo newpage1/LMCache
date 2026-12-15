@@ -200,6 +200,7 @@ def make_controller(
     adapters: list,
     policy: PrefetchPolicy | None = None,
     inflight_watermark: float = 0.5,
+    trim_l1_lookup: bool = False,
 ) -> PrefetchController:
     """Build a controller over one L1 manager and the given adapters."""
     return PrefetchController(
@@ -209,6 +210,7 @@ def make_controller(
         adapter_descriptors=[make_descriptor(i) for i in range(len(adapters))],
         policy=policy or BufferOnlyPrefetchPolicy(),
         inflight_watermark=inflight_watermark,
+        trim_l1_lookup=trim_l1_lookup,
     )
 
 
@@ -818,6 +820,66 @@ class TestNoHitsAndFastPath:
         assert row_bits(result) == [0]
         assert l1_manager.is_key_evictable(keys[2])
         l1_manager.finish_read([keys[0]])
+
+
+# =============================================================================
+# DDR lookup with a secondary tier attached
+# =============================================================================
+
+
+class TestL1FastPath:
+    def test_complete_l1_hit_is_ready_before_controller_starts(self, l1_manager):
+        keys = [make_object_key(i) for i in range(3)]
+        write_keys_to_l1(l1_manager, keys, make_layout())
+        adapter = make_adapter()
+        ctrl = PrefetchController(
+            l1_managers=[l1_manager],
+            l1_manager_descriptors=[
+                L1ManagerDescriptor(index=0, config=make_l1_config())
+            ],
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+            l1_fast_path=True,
+        )
+        try:
+            req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+            assert hit_counts(ctrl.query_prefetch_result(req_id)) == (3, 0)
+            assert_read_locked(l1_manager, keys)
+            l1_manager.finish_read(keys)
+            assert all(l1_manager.is_key_evictable(key) for key in keys)
+        finally:
+            ctrl.start()
+            ctrl.stop()
+            adapter.close()
+
+    def test_mixed_hit_releases_probe_locks_and_loads_l2(self, l1_manager):
+        keys = [make_object_key(i) for i in range(3)]
+        layout = make_layout()
+        write_keys_to_l1(l1_manager, keys[:1], layout)
+        adapter = make_adapter()
+        store_keys_in_l2(adapter, keys[1:], layout)
+        ctrl = PrefetchController(
+            l1_managers=[l1_manager],
+            l1_manager_descriptors=[
+                L1ManagerDescriptor(index=0, config=make_l1_config())
+            ],
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultPrefetchPolicy(),
+            l1_fast_path=True,
+        )
+        try:
+            req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+            assert ctrl.query_prefetch_result(req_id) is None
+            assert l1_manager.is_key_evictable(keys[0])
+            ctrl.start()
+            assert hit_counts(wait_for_result(ctrl, req_id)) == (1, 2)
+            l1_manager.finish_read(keys)
+            assert all(l1_manager.is_key_evictable(key) for key in keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
 
 
 # =============================================================================
@@ -1474,11 +1536,16 @@ class LookupCountingAdapter(MockL2Adapter):
     def __init__(self) -> None:
         super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
         self.lookup_count = 0
+        self.lookup_batches: list[list[ObjectKey]] = []
+
+    def supports_partial_lookup(self) -> bool:
+        return True
 
     def submit_lookup_and_lock_task(
         self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
     ) -> L2TaskId:
         self.lookup_count += 1
+        self.lookup_batches.append(list(keys))
         return super().submit_lookup_and_lock_task(keys, group_layout_descs)
 
 
@@ -1536,6 +1603,47 @@ class TestL1ServesWholeRequest:
         assert row_bits(result, 0) == [0, 1, 2, 3]
         assert hit_counts(result) == hits
         assert_l2_unlocked(adapter)
+        ctrl.stop()
+        adapter.close()
+
+
+class TestL1LookupTrim:
+    @pytest.mark.parametrize("trim_l1_lookup", [False, True])
+    def test_l2_lookup_excludes_l1_hits_when_enabled(
+        self, l1_manager, trim_l1_lookup: bool
+    ):
+        """The optional trim sends only DDR misses to a compatible L2 adapter."""
+        adapter = LookupCountingAdapter()
+        layout = make_layout()
+        row0 = [make_object_key(i, gid=0) for i in range(4)]
+        row1 = [make_object_key(i, gid=1) for i in range(4)]
+        all_keys = row0 + row1
+        store_keys_in_l2(adapter, all_keys, layout)
+        write_keys_to_l1(l1_manager, [row0[0], row0[2], row1[1]], layout)
+        ctrl = make_controller(l1_manager, [adapter], trim_l1_lookup=trim_l1_lookup)
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            make_spec([make_group(row0, gid=0), make_group(row1, gid=1)])
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        expected_keys = (
+            all_keys
+            if not trim_l1_lookup
+            else [row0[1], row0[3], row1[0], row1[2], row1[3]]
+        )
+        assert adapter.lookup_batches == [expected_keys]
+        assert row_bits(result, 0) == [0, 1, 2, 3]
+        assert row_bits(result, 1) == [0, 1, 2, 3]
+        assert hit_counts(result) == (3, 5)
+        assert result is not None and result.found_cells is not None
+        assert [row.get_indices_list() for row in result.found_cells] == [
+            [0, 1, 2, 3],
+            [0, 1, 2, 3],
+        ]
+        assert_l2_unlocked(adapter)
+        l1_manager.finish_read(all_keys)
         ctrl.stop()
         adapter.close()
 
@@ -2558,6 +2666,55 @@ def watermark_for(l1_manager: DramL1Manager, num_objects: float) -> float:
 
 
 class TestPrefetchLockedBudget:
+    @pytest.mark.parametrize("fast_path", [False, True])
+    def test_ddr_hit_while_ssd_lookup_is_waiting(self, fast_path: bool) -> None:
+        """A fully resident request can bypass a full L2 admission budget."""
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(5)]
+        store_keys_in_l2(adapter, keys[:4], layout)
+        write_keys_to_l1(l1_manager, keys[4:], layout)
+        ctrl = PrefetchController(
+            l1_managers=[l1_manager],
+            l1_manager_descriptors=[
+                L1ManagerDescriptor(index=0, config=make_l1_config())
+            ],
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=BufferOnlyPrefetchPolicy(),
+            inflight_watermark=watermark_for(l1_manager, 2.5),
+            l1_fast_path=fast_path,
+        )
+        ctrl.start()
+        try:
+            held = ctrl.submit_prefetch_request(single_row_spec(keys[:2]))
+            assert hit_counts(wait_for_result(ctrl, held)) == (0, 2)
+            queued = ctrl.submit_prefetch_request(single_row_spec(keys[2:4]))
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["pending_queue_size"] == 1
+            )
+
+            ddr = ctrl.submit_prefetch_request(single_row_spec(keys[4:]))
+            result = ctrl.query_prefetch_result(ddr)
+            if fast_path:
+                assert hit_counts(result) == (1, 0)
+                l1_manager.finish_read(keys[4:])
+            else:
+                assert result is None
+
+            l1_manager.finish_read(keys[:2])
+            assert hit_counts(wait_for_result(ctrl, queued)) == (0, 2)
+            l1_manager.finish_read(keys[2:4])
+            if not fast_path:
+                assert hit_counts(wait_for_result(ctrl, ddr)) == (1, 0)
+                l1_manager.finish_read(keys[4:])
+            assert l1_manager.get_prefetch_locked_bytes() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
     @pytest.mark.parametrize(
         "priority, queue",
         [

@@ -31,6 +31,7 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConf
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     BufferOnlyPrefetchPolicy,
     DefaultPrefetchPolicy,
+    PlacementHintPrefetchPolicy,
     PrefetchPlan,
     PrefetchPolicy,
     create_prefetch_policy,
@@ -539,6 +540,19 @@ class TestDefaultContract:
 
 
 class TestRetention:
+    def test_placement_hint_drops_ssd_objects_only(self) -> None:
+        keys = [
+            ObjectKey(
+                identity=key.identity,
+                extra_attributes={"lmcache.storage_tier": tier},
+            )
+            for key, tier in zip(_group(3).keys, ("ddr", "ssd", ""), strict=True)
+        ]
+        retained = PlacementHintPrefetchPolicy().plan_l1_retention(
+            keys, _l1_descs(0)[0], _l2_descs(0)[0]
+        )
+        assert retained == [True, False, True]
+
     def test_default_keeps_every_loading_key(self) -> None:
         """The default policy marks every loading key retained."""
         keys = _group(4).keys

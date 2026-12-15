@@ -197,5 +197,31 @@ class BufferOnlyStorePolicy(DefaultStorePolicy):
         return list(keys)
 
 
+class PlacementHintStorePolicy(DefaultStorePolicy):
+    """Route explicitly tagged objects to DDR or the configured L2.
+
+    The hint is advisory and excluded from ObjectKey identity. A DDR hint
+    keeps the first write in L1. An SSD hint stages through L1 and drops the
+    L1 copy only after L2 has acknowledged the store. Unmarked requests
+    use the default policy.
+    """
+
+    _HINT = "lmcache.storage_tier"
+
+    def select_store_targets(
+        self, keys: list[ObjectKey], adapters: list[L2AdapterDescriptor]
+    ) -> dict[int, list[ObjectKey]]:
+        """Exclude explicit DDR objects from L2 stores."""
+        spill = [key for key in keys if key.extra_attributes.get(self._HINT) != "ddr"]
+        return {adapter.index: list(spill) for adapter in adapters} if spill else {}
+
+    def select_l1_deletions(
+        self, keys: list[ObjectKey], adapter: L2AdapterDescriptor
+    ) -> list[ObjectKey]:
+        """Release DDR staging for explicitly SSD-placed objects."""
+        return [key for key in keys if key.extra_attributes.get(self._HINT) == "ssd"]
+
+
+register_store_policy("placement_hint", PlacementHintStorePolicy)
 register_store_policy("default", DefaultStorePolicy)
 register_store_policy("skip_l1", BufferOnlyStorePolicy)

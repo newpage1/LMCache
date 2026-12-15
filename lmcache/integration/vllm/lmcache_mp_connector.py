@@ -1918,6 +1918,25 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 connectors output.
         """
         store_pins = self._store_pins
+        if connector_output.finished_recving:
+            completed_at = time.monotonic()
+            failed = getattr(connector_output, "failed_recving", None) or ()
+            invalid_blocks = connector_output.invalid_block_ids
+            for request_id in connector_output.finished_recving:
+                tracker = self.request_trackers.get(request_id)
+                if (
+                    tracker is not None
+                    and tracker.state == LMCacheMPRequestState.READY
+                    and tracker.num_lmcache_hit_tokens > tracker.num_vllm_hit_tokens
+                    and tracker.num_scheduled_tokens == 0
+                    and tracker.receive_completed_at is None
+                    and request_id not in failed
+                    and not any(
+                        invalid_blocks.intersection(block_ids)
+                        for block_ids in tracker.allocated_block_ids.values()
+                    )
+                ):
+                    tracker.receive_completed_at = completed_at
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, LMCacheMPWorkerMetadata):
             store_pins.on_stores_ended(meta.ended_pins)
@@ -2213,6 +2232,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             request_tracker = self._get_request_tracker(new_request.req_id)
 
             num_new_tokens = scheduler_output.num_scheduled_tokens[new_request.req_id]
+            self._record_ready_to_schedule(request_tracker)
             request_tracker.increase_num_scheduled_tokens(num_new_tokens)
             request_tracker.update_num_engine_computed_tokens(
                 new_request.num_computed_tokens, num_new_tokens
@@ -2242,6 +2262,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         resumed_ids = getattr(cached_reqs, "resumed_req_ids", ())
         for idx, request_id in enumerate(cached_reqs.req_ids):
             request_tracker = self._get_request_tracker(request_id)
+            self._record_ready_to_schedule(request_tracker)
 
             # Update block ids
             new_block_ids = cached_reqs.new_block_ids[idx] or ()
@@ -2271,6 +2292,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 continue
 
             self._add_chunk_stores(scheduler_output, request_tracker, metadata)
+
+    def _record_ready_to_schedule(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Record the scheduler observation after an async KV receive."""
+        if tracker.receive_completed_at is None:
+            return
+        self._connector_stats.record_ready_to_schedule(
+            time.monotonic() - tracker.receive_completed_at
+        )
+        tracker.receive_completed_at = None
 
     def _report_block_allocation_deltas(
         self,

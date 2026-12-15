@@ -291,6 +291,14 @@ class L2AdapterInterface(ABC):
         """
         pass
 
+    def supports_partial_lookup(self) -> bool:
+        """Return whether lookup accepts a compact subset of request keys.
+
+        Opt in if results follow the submitted key order and lookup accepts
+        unequal numbers of keys per request row.
+        """
+        return False
+
     @abstractmethod
     def submit_unlock(
         self,

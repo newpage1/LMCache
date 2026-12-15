@@ -132,6 +132,8 @@ class ExtraConfigDefault(enum.Enum):
     heartbeat_interval = 10.0
     # Poll status replies without blocking the scheduler by default.
     nonblocking_lookup_status = True
+    lookup_status_poll_interval_ms = 0.0
+    lookup_status_wait_ms = 0.0
     # Routing mode for ``create_transfer_context``: ``auto`` resolves to
     # the device spec's declared default (derived from
     # ``is_lmcache_driven_available()``: CUDA and NPU -> lmcache_driven;
@@ -660,6 +662,8 @@ class LMCacheMPSchedulerAdapter:
         self._nonblocking_lookup_status = (
             ExtraConfigDefault.nonblocking_lookup_status.default
         )
+        self._lookup_status_poll_interval = 0.0
+        self._lookup_status_wait = 0.0
         client_minimum_chunk_size: int | None = None
         if extra_config is not None:
             cfg = _resolve_extra_config(extra_config)
@@ -668,6 +672,12 @@ class LMCacheMPSchedulerAdapter:
             self._nonblocking_lookup_status = cfg[
                 ExtraConfigDefault.nonblocking_lookup_status.name
             ]
+            self._lookup_status_poll_interval = (
+                cfg[ExtraConfigDefault.lookup_status_poll_interval_ms.name] / 1000
+            )
+            self._lookup_status_wait = (
+                cfg[ExtraConfigDefault.lookup_status_wait_ms.name] / 1000
+            )
             client_minimum_chunk_size = extra_config.get("lmcache.mp.chunk_size")
         self._mq_timeout = mq_timeout
         self._required_chunk_alignment = required_chunk_alignment
@@ -913,6 +923,8 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
+            status_poll_interval=self._lookup_status_poll_interval,
+            status_wait_seconds=self._lookup_status_wait,
         )
         self._lookups[request_id] = lookup
         lookup.submit()

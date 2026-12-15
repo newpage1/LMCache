@@ -336,6 +336,26 @@ class BufferOnlyPrefetchPolicy(DefaultPrefetchPolicy):
         return [False] * len(keys)
 
 
+class PlacementHintPrefetchPolicy(DefaultPrefetchPolicy):
+    """Retain only objects whose request placement hint selects DDR.
+
+    Objects tagged ``lmcache.storage_tier=ssd`` remain temporary after an L2
+    read. Untagged and DDR-tagged objects retain the default behavior.
+    """
+
+    def plan_l1_retention(
+        self,
+        keys: list[ObjectKey],
+        l1_manager_desc: L1ManagerDescriptor,
+        l2_adapter_desc: L2AdapterDescriptor,
+    ) -> list[bool]:
+        """Return one retention decision per key based on its placement hint."""
+        del l1_manager_desc, l2_adapter_desc
+        return [
+            key.extra_attributes.get("lmcache.storage_tier") != "ssd" for key in keys
+        ]
+
+
 # Deprecated alias of DefaultPrefetchPolicy, kept for existing imports.
 RetainPrefetchPolicy = DefaultPrefetchPolicy
 
@@ -394,4 +414,5 @@ def create_prefetch_policy(name: str) -> PrefetchPolicy:
 
 register_prefetch_policy("default", DefaultPrefetchPolicy)
 register_prefetch_policy("skip_l1", BufferOnlyPrefetchPolicy)
+register_prefetch_policy("placement_hint", PlacementHintPrefetchPolicy)
 register_prefetch_policy("retain", DefaultPrefetchPolicy)

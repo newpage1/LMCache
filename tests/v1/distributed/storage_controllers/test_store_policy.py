@@ -66,6 +66,25 @@ class TestDefaultStorePolicyTargets:
         assert 0 in result
         assert result[0] == keys
 
+    def test_placement_hint_keeps_identity_and_selects_medium(self) -> None:
+        policy = create_store_policy("placement_hint", [])
+        adapter = make_descriptor(0)
+        ddr = ObjectKey(
+            identity=make_object_key(0).identity,
+            extra_attributes={"lmcache.storage_tier": "ddr"},
+        )
+        ssd = ObjectKey(
+            identity=make_object_key(1).identity,
+            extra_attributes={"lmcache.storage_tier": "ssd"},
+        )
+        unknown = make_object_key(2)
+        assert ddr == make_object_key(0)
+        assert policy.select_store_targets([ddr, ssd, unknown], [adapter]) == {
+            0: [ssd, unknown]
+        }
+        assert policy.select_l1_deletions([ddr, ssd, unknown], adapter) == [ssd]
+        assert policy.select_store_targets([ddr], [adapter]) == {}
+
     def test_multiple_adapters_all_keys_to_each(self):
         """All keys should be sent to every adapter."""
         policy = DefaultStorePolicy([])

@@ -127,6 +127,7 @@ class LMCacheMPRequestTracker:
     request_configs: dict[str, Any] | None = None
     max_offload_tokens: int | None = None
     lookup_started_at: float | None = None
+    receive_completed_at: float | None = None
 
     # Prefix tokens the LMCache lookup skipped because vLLM's APC covers them,
     # chunk-aligned; frozen at submit, unlike the per-poll num_vllm_hit_tokens.
@@ -163,6 +164,7 @@ class LMCacheMPRequestTracker:
                 del request_configs[offload_limit_key]
         self.request_configs = apply_lora_tag(request_configs, request.lora_request)
         self.lookup_started_at = None
+        self.receive_completed_at = None
         self.all_token_ids = request.all_token_ids
         self.num_prompt_tokens = request.num_prompt_tokens
         self.allocated_block_ids = {}

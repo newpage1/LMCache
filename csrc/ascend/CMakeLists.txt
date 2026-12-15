@@ -94,6 +94,8 @@ target_link_libraries(
   npu_ops
   PUBLIC
   ${TORCH_LIBRARIES}
+  # The pybind torch::Device caster uses symbols from PyTorch's Python library.
+  ${TORCH_LIBS_DIR}/libtorch_python.so
   libtorch_npu.so
   cache_kernels
   ascendcl

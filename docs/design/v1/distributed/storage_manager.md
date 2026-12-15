@@ -50,6 +50,10 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
   `memory_tags.md`). A spec that allows no L2 adapter, or one submitted with
   no L2 adapter attached, is served on the calling thread and its result is
   available when the call returns.
+  With `--l1-prefetch-fast-path`, a complete L1 hit also finishes on the
+  calling thread. For partial hits, the controller releases the probe locks
+  before submitting to the regular L2 queue. The same fetching policy
+  determines whether the requested rows are complete.
 - `query_prefetch_status(handle) -> PrefetchResult | None` returns `None`
   while loading, otherwise the result: bit `i` of `hit_cells[k]` is set iff
   `key_groups[k].keys[i]` is resident (and read-locked under `LOCK`), split

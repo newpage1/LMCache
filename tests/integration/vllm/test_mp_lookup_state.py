@@ -59,6 +59,7 @@ class FakeClient:
     def __init__(self) -> None:
         self.lookups: list[MessagingFuture[Any]] = []
         self.queries: list[MessagingFuture[Any]] = []
+        self.status_waits: list[float] = []
         self.frees: list[IPCCacheServerKey] = []
         self.next_lookups: deque[MessagingFuture[Any]] = deque()
         self.next_queries: deque[MessagingFuture[Any]] = deque()
@@ -96,6 +97,13 @@ class FakeClient:
         self.frees.append(key)
         return ready(None)
 
+    def wait_prefetch_status(
+        self, request_id: str, timeout: float
+    ) -> MessagingFuture[Any]:
+        """Start a status request that can wait on the server."""
+        self.status_waits.append(timeout)
+        return self.query_prefetch_status(request_id)
+
     def pending_query(self) -> MessagingFuture[Any] | None:
         """Return the status query in flight, if any."""
         with self.lock:
@@ -125,7 +133,11 @@ def make_key(num_tokens: int = 256) -> IPCCacheServerKey:
 
 
 def make_state(
-    count: int = 1, timeout: float = 5.0, blocking_lookup: bool = False
+    count: int = 1,
+    timeout: float = 5.0,
+    blocking_lookup: bool = False,
+    status_poll_interval: float = 0.0,
+    status_wait_seconds: float = 0.0,
 ) -> tuple[LookupState, list[FakeClient]]:
     """Return a lookup state over ``count`` fake servers."""
     clients = [FakeClient() for _ in range(count)]
@@ -136,6 +148,8 @@ def make_state(
         tokens_per_chunk=TOKENS_PER_CHUNK,
         timeout=timeout,
         blocking_lookup=blocking_lookup,
+        status_poll_interval=status_poll_interval,
+        status_wait_seconds=status_wait_seconds,
     )
     return state, clients
 
@@ -210,6 +224,49 @@ def test_at_most_one_new_status_query_per_check() -> None:
     assert len(client.queries) <= checks + 1
     assert state.get_result() is None
     assert not client.violations
+
+
+def test_status_poll_interval_limits_retries_without_delaying_first_query(
+    clock: list[float],
+) -> None:
+    state, (client,) = make_state(status_poll_interval=0.125)
+    state.submit()
+    client.lookups[0].set_result(None)
+    assert len(client.queries) == 1
+    state.on_scheduler_check()
+    client.queries[0].set_result(None)
+    for _ in range(10):
+        state.on_scheduler_check()
+    assert len(client.queries) == 1
+
+    clock[0] += 0.125
+    state.on_scheduler_check()
+    assert len(client.queries) == 2
+    client.queries[1].set_result(2 * TOKENS_PER_CHUNK)
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+
+
+def test_status_wait_keeps_scheduler_nonblocking_and_retries_after_timeout() -> None:
+    state, (client,) = make_state(status_wait_seconds=0.05)
+    state.submit()
+    client.lookups[0].set_result(None)
+    assert client.status_waits == [0.05]
+    for _ in range(5):
+        assert state.on_scheduler_check() == []
+    assert len(client.queries) == 1
+    assert state.get_result() is None
+    client.queries[0].set_result(None)
+    assert client.status_waits == [0.05, 0.05]
+    client.queries[1].set_result(2 * TOKENS_PER_CHUNK)
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+
+
+@pytest.mark.parametrize(
+    ("wait", "blocking"), [(float("nan"), False), (0.11, False), (0.05, True)]
+)
+def test_status_wait_rejects_invalid_configuration(wait: float, blocking: bool) -> None:
+    with pytest.raises(ValueError, match="status wait"):
+        make_state(status_wait_seconds=wait, blocking_lookup=blocking)
 
 
 def test_unequal_hits_take_the_minimum_and_free_the_excess_tail_once() -> None:

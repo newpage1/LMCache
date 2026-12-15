@@ -702,9 +702,13 @@ def test_lookup_retrieve_and_cleanup(
     sending, receiving = worker.get_finished(set())
     assert not sending
     assert receiving == {"request"}
-    scheduler.update_connector_output(KVConnectorOutput(finished_recving=receiving))
-    assert worker.get_block_ids_with_load_errors() == (
-        set() if retrieve_success else {2}
+    failed_blocks = worker.get_block_ids_with_load_errors()
+    assert failed_blocks == (set() if retrieve_success else {2})
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            finished_recving=receiving,
+            invalid_block_ids=failed_blocks,
+        )
     )
     assert not any(worker.get_finished(set()))
     mock_io.scheduler.cleanup_lookup_result.reset_mock()
@@ -731,6 +735,57 @@ def test_lookup_retrieve_and_cleanup(
             world_size=1,
             kv_rank=0,
         )
+
+
+@pytest.mark.parametrize("failed_blocks", [set(), {2}])
+def test_ready_to_schedule_records_once_after_successful_receive(
+    mock_io: SimpleNamespace, failed_blocks: set[int]
+) -> None:
+    scheduler = LMCacheMPConnector(
+        _config(
+            KVTransferConfig(
+                kv_connector="LMCacheMPConnector", kv_role="kv_consumer"
+            )
+        ),
+        KVConnectorRole.SCHEDULER,
+    )
+    request = _request()
+    try:
+        mock_io.scheduler.check_lookup_result.return_value = 8
+        assert scheduler.get_num_new_matched_tokens(request, 4) == (4, True)
+        scheduler.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([1, 2],)), 4
+        )
+        assert len(scheduler.build_connector_meta(_schedule()).requests) == 1
+        scheduler.get_kv_connector_stats()
+        with pytest.MonkeyPatch.context() as patch:
+            clock = MagicMock(return_value=1.0)
+            patch.setattr(connector_mod, "time", SimpleNamespace(monotonic=clock))
+            scheduler.update_connector_output(
+                KVConnectorOutput(
+                    finished_recving={"request"}, invalid_block_ids=failed_blocks
+                )
+            )
+            clock.return_value = 1.005
+            scheduler.build_connector_meta(_schedule())
+            assert scheduler.get_kv_connector_stats() is None
+            clock.return_value = 1.025
+            scheduler.build_connector_meta(
+                _schedule(num_tokens=4, new=True, num_computed_tokens=8)
+            )
+            stats = scheduler.get_kv_connector_stats()
+            if failed_blocks:
+                assert stats is None
+            else:
+                assert stats is not None
+                assert stats.reduce() == {
+                    "LMCache MP ready-to-schedule count": 1,
+                    "LMCache MP ready-to-schedule avg latency (ms)": 25.0,
+                }
+            scheduler.build_connector_meta(_schedule(num_tokens=1))
+            assert scheduler.get_kv_connector_stats() is None
+    finally:
+        scheduler.shutdown()
 
 
 def test_cached_token_stats_without_lookup(

@@ -887,6 +887,12 @@ class StorageManagerConfig:
     keys there. 0 creates none, and the server then stores no unfull
     chunks."""
 
+    l1_prefetch_fast_path: bool = False
+    """Serve complete L1 hits before joining the L2 prefetch queue."""
+
+    l2_prefetch_trim_l1_hits: bool = False
+    """Omit pinned L1 hits from eligible L2 lookups."""
+
     def __post_init__(self) -> None:
         if self.unfull_chunk_l1_size_in_bytes < 0:
             raise ValueError(
@@ -1272,6 +1278,16 @@ def add_storage_manager_args(
         "deprecated alias of 'default'.",
     )
     policy_group.add_argument(
+        "--l1-prefetch-fast-path",
+        action="store_true",
+        help="Serve complete L1 hits without waiting for L2 prefetch admission.",
+    )
+    policy_group.add_argument(
+        "--l2-prefetch-trim-l1-hits",
+        action="store_true",
+        help="Omit pinned L1 hits from compatible L2 lookups with built-in policies.",
+    )
+    policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",
         type=float,
         default=0.5,
@@ -1427,6 +1443,8 @@ def parse_args_to_config(
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+            l1_prefetch_fast_path=getattr(args, "l1_prefetch_fast_path", False),
+            l2_prefetch_trim_l1_hits=getattr(args, "l2_prefetch_trim_l1_hits", False),
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1519,6 +1537,8 @@ def parse_args_to_config(
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
+        l1_prefetch_fast_path=getattr(args, "l1_prefetch_fast_path", False),
+        l2_prefetch_trim_l1_hits=getattr(args, "l2_prefetch_trim_l1_hits", False),
     )
     return config
 

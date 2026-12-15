@@ -911,8 +911,15 @@ Source: ``lmcache/v1/distributed/config.py``
        The ``skip_l1`` policy uses the same load plan, but prefetched keys
        are temporary (deleted after the reader finishes);
        ``--enable-p2p-write`` selects it automatically.
-       Choices: ``default``, ``skip_l1``.  ``retain`` is a deprecated alias
-       of ``default``.
+       The ``placement_hint`` policy keeps DDR-tagged and untagged objects in
+       L1, while SSD-tagged objects stay temporary after an L2 load. Choices:
+       ``default``, ``skip_l1``, ``placement_hint``. ``retain`` is a deprecated
+       alias of ``default``.
+   * - ``--l2-prefetch-trim-l1-hits``
+     - disabled
+     - Omit pinned L1 hits from compatible L2 lookups with the built-in
+       prefetch policies. Private FS adapters accept the compact key list.
+       P2P lookups use the full request grid.
    * - ``--l2-prefetch-inflight-watermark``
      - ``0.5``
      - Fraction of L1 capacity, in (0, 1], that in-flight prefetch
@@ -1281,6 +1288,18 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        callback, for example when long prefill steps delay observation of an
        already-ready reply. LOOKUP acknowledgement polling
        remains asynchronous. Available with the current ``LMCacheMPConnector``.
+   * - ``lmcache.mp.lookup_status_poll_interval_ms``
+     - ``0.0``
+     - Minimum milliseconds between lookup-status RPC sends per request and
+       server. The first status query is immediate. A positive value reduces
+       polling while prefetch is pending and can delay observation of readiness.
+   * - ``lmcache.mp.lookup_status_wait_ms``
+     - ``0.0``
+     - Maximum time in milliseconds for each server-side status wait, in
+       the range 0 to 100. Zero uses immediate status polling. A positive
+       value requires nonblocking scheduler lookup and an LMCache server
+       with the WaitPrefetchStatus RPC. Each pending wait occupies a server
+       handler until completion or timeout.
    * - ``lmcache.mp.eager_prefetch``
      - ``false``
      - Submit the LMCache lookup when a request enters vLLM's waiting queue,

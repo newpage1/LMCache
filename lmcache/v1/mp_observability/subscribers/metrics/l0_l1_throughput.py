@@ -68,6 +68,14 @@ class L0L1ThroughputSubscriber(EventSubscriber):
             ),
             unit="GB/s",
         )
+        self._load_duration_hist = meter.create_histogram(
+            "lmcache_mp.l0_l1_load_duration",
+            description=(
+                "CPU→GPU load interval per request with bytes transferred, "
+                "from transfer START to END."
+            ),
+            unit="s",
+        )
 
     # -- EventSubscriber interface -----------------------------------------
 
@@ -105,6 +113,7 @@ class L0L1ThroughputSubscriber(EventSubscriber):
             event=event,
             pending=self._pending_load,
             hist=self._load_hist,
+            duration_hist=self._load_duration_hist,
         )
 
     # -- Core computation --------------------------------------------------
@@ -147,6 +156,7 @@ class L0L1ThroughputSubscriber(EventSubscriber):
         event: Event,
         pending: dict[tuple[str, str], float],
         hist: Any,
+        duration_hist: Any = None,
     ) -> None:
         """Record one throughput sample from a matched START/END pair.
 
@@ -168,4 +178,7 @@ class L0L1ThroughputSubscriber(EventSubscriber):
         if dt <= 0:
             return
 
-        hist.record(total_bytes / dt / 1e9, attributes=cls._metric_attributes(event))
+        attributes = cls._metric_attributes(event)
+        hist.record(total_bytes / dt / 1e9, attributes=attributes)
+        if duration_hist is not None:
+            duration_hist.record(dt, attributes=attributes)

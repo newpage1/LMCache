@@ -48,3 +48,32 @@ def test_buffer_only_mode_warns_unless_prefetch_policy_is_skip_l1(args, warns):
     keeps loaded keys in L1 logs a warning; nothing else does."""
     messages = _config_warnings(args)
     assert any("skip_l1" in m for m in messages) is warns
+
+
+def test_l1_prefetch_fast_path_is_disabled_by_default():
+    """The DDR shortcut remains opt-in for existing deployments."""
+    parsed = parse_args(["--l1-size-gb", "1", "--eviction-policy", "LRU"])
+    assert parsed.l1_prefetch_fast_path is False
+
+
+def test_placement_hint_prefetch_policy_is_accepted() -> None:
+    """Placement-aware retention is a valid built-in prefetch policy."""
+    parsed = parse_args(
+        [
+            "--l1-size-gb",
+            "1",
+            "--eviction-policy",
+            "LRU",
+            "--l2-prefetch-policy",
+            "placement_hint",
+        ]
+    )
+    assert parsed.prefetch_policy == "placement_hint"
+
+
+def test_l1_prefetch_fast_path_is_enabled_by_flag():
+    """The public server flag reaches the storage manager config."""
+    parsed = parse_args(
+        ["--l1-size-gb", "1", "--eviction-policy", "LRU", "--l1-prefetch-fast-path"]
+    )
+    assert parsed.l1_prefetch_fast_path is True

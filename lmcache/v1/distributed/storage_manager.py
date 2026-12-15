@@ -263,6 +263,8 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                l1_fast_path=config.l1_prefetch_fast_path,
+                trim_l1_lookup=config.l2_prefetch_trim_l1_hits,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)

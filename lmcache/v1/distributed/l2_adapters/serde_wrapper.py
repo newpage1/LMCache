@@ -245,6 +245,10 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         return self._inner.query_lookup_and_lock_result(task_id)
 
+    def supports_partial_lookup(self) -> bool:
+        """Return whether the wrapped adapter accepts compact lookups."""
+        return self._inner.supports_partial_lookup()
+
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         self._inner.submit_unlock(keys)
 

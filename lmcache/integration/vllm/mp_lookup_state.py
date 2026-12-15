@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import enum
 import functools
+import math
 import threading
 import time
 
@@ -62,6 +63,9 @@ class _Server:
     """Whether a scheduler check ran since the QUERY_PREFETCH_STATUS in flight
     was sent."""
 
+    next_status_poll_at: float = 0.0
+    """Earliest monotonic time to send another status query."""
+
     hit_tokens: int = 0
     """Final hit token count, set in RESOLVED."""
 
@@ -106,6 +110,8 @@ class LookupState:
         tokens_per_chunk: int,
         timeout: float,
         blocking_lookup: bool,
+        status_poll_interval: float = 0.0,
+        status_wait_seconds: float = 0.0,
     ) -> None:
         """
         Args:
@@ -117,12 +123,24 @@ class LookupState:
             blocking_lookup: Whether ``on_scheduler_check`` waits for the
                 QUERY_PREFETCH_STATUS replies in flight. LOOKUP replies are
                 never waited for.
+            status_poll_interval: Minimum seconds between status RPC sends
+                for the same server. The first query is sent immediately.
+            status_wait_seconds: Maximum time for one server-side status wait.
+                Zero uses immediate polling.
         """
+        if not math.isfinite(status_poll_interval) or status_poll_interval < 0:
+            raise ValueError("status_poll_interval must be finite and nonnegative")
         self._key = key
         self._tp_size = tp_size
         self._tokens_per_chunk = tokens_per_chunk
         self._timeout = timeout
         self._blocking_lookup = blocking_lookup
+        self._status_poll_interval = status_poll_interval
+        if not 0 <= status_wait_seconds <= 0.1:
+            raise ValueError("status wait must be between 0 and 100 ms")
+        if status_wait_seconds and blocking_lookup:
+            raise ValueError("status wait requires nonblocking scheduler lookup")
+        self._status_wait_seconds = min(status_wait_seconds, timeout / 2)
 
         # Progress of every server, keyed by URL.
         self._servers = {url: _Server(client) for url, client in clients.items()}
@@ -247,8 +265,12 @@ class LookupState:
 
             sent_queries = self._handle_completed_rpcs()
 
+            now = time.monotonic()
             for url, server in self._servers.items():
-                if server.phase is _Phase.NEEDS_REQUERY:
+                if (
+                    server.phase is _Phase.NEEDS_REQUERY
+                    and now >= server.next_status_poll_at
+                ):
                     sent_queries.append(self._send_query_prefetch_status(url, server))
 
             queries_to_wait: list[tuple[_RpcFuture, float]] = []
@@ -345,7 +367,7 @@ class LookupState:
                 self._maybe_resolve_lookup_result()
                 return []
 
-        if server.scheduler_checked:
+        if server.scheduler_checked and time.monotonic() >= server.next_status_poll_at:
             return [self._send_query_prefetch_status(url, server)]
 
         server.phase = _Phase.NEEDS_REQUERY
@@ -356,10 +378,17 @@ class LookupState:
         self, url: str, server: _Server
     ) -> tuple[str, _QueryPrefetchStatusFuture]:
         """Send QUERY_PREFETCH_STATUS to one server; caller holds the lock."""
-        future = server.client.query_prefetch_status(self._key.request_id)
+        sent_at = time.monotonic()
+        if self._status_wait_seconds:
+            future = server.client.wait_prefetch_status(
+                self._key.request_id, self._status_wait_seconds
+            )
+        else:
+            future = server.client.query_prefetch_status(self._key.request_id)
         server.phase = _Phase.QUERY_PREFETCH_STATUS_IN_FLIGHT
         server.future = future
-        server.deadline = time.monotonic() + self._timeout
+        server.deadline = sent_at + self._timeout
+        server.next_status_poll_at = sent_at + self._status_poll_interval
         server.scheduler_checked = False
         return url, future
 

@@ -25,6 +25,7 @@ from tests.v1.mp_observability.subscribers.metrics.otel_setup import reader as _
 _DRAIN_WAIT = 0.15
 _STORE_METRIC = "lmcache_mp.l0_l1_store_throughput"
 _LOAD_METRIC = "lmcache_mp.l0_l1_load_throughput"
+_LOAD_DURATION = "lmcache_mp.l0_l1_load_duration"
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +100,22 @@ def _sum(name: str) -> float:
 def _attrs_of_nonzero_dps(name: str) -> list[dict]:
     dps = _read_histograms().get(name, [])
     return [dict(dp.attributes) for dp in dps if dp.count > 0]
+
+
+def test_load_duration_pairs_transfer_events(subscriber):
+    start_count = _total_count(_LOAD_DURATION)
+    start_sum = _sum(_LOAD_DURATION)
+    subscribers = subscriber.get_subscriptions()
+    start = subscribers[EventType.MP_RETRIEVE_START]
+    end = subscribers[EventType.MP_RETRIEVE_END]
+    start(_start_event(EventType.MP_RETRIEVE_START, "r1", 10.0))
+    end(_end_event(EventType.MP_RETRIEVE_END, "unpaired", 10.1, 1_000_000))
+    end(_end_event(EventType.MP_RETRIEVE_END, "r1", 10.25, 1_000_000))
+    end(_end_event(EventType.MP_RETRIEVE_END, "r1", 10.5, 1_000_000))
+    start(_start_event(EventType.MP_RETRIEVE_START, "empty", 10.5))
+    end(_end_event(EventType.MP_RETRIEVE_END, "empty", 10.6, 0))
+    assert _total_count(_LOAD_DURATION) == start_count + 1
+    assert _sum(_LOAD_DURATION) - start_sum == pytest.approx(0.25)
 
 
 # ---------------------------------------------------------------------------

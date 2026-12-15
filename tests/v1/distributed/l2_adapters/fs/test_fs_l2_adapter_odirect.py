@@ -166,6 +166,44 @@ class TestBlockSize:
 
 
 class TestStoreLoad:
+    @pytest.mark.parametrize(
+        "flatcake_enabled, flatcake_read_concurrency", [(False, 1), (True, 4)]
+    )
+    def test_batch_preserves_order_and_misses(
+        self,
+        tmp_path: Path,
+        real_odirect: None,
+        flatcake_enabled: bool,
+        flatcake_read_concurrency: int,
+    ) -> None:
+        adapter = FSL2Adapter(
+            FSL2AdapterConfig.from_dict(
+                {
+                    "base_path": str(tmp_path),
+                    "use_odirect": True,
+                    "flatcake_enabled": flatcake_enabled,
+                    "flatcake_read_concurrency": flatcake_read_concurrency,
+                }
+            )
+        )
+        try:
+            keys = [_key(bytes([i])) for i in range(6)]
+            for i in (1, 3, 5):
+                assert _store(adapter, keys[i], _Buf(bytes([i]) * _SIZE)) == _SIZE
+
+            order = (5, 0, 1, 2, 3, 4)
+            outputs = [_Buf(bytes(_SIZE)) for _ in order]
+            task = adapter.submit_load_task(
+                [keys[i] for i in order], cast("list[MemoryObj]", outputs)
+            )
+            hits = _wait(lambda: adapter.query_load_result(task), "batch load")
+            assert hits.get_indices_list() == [0, 2, 4]
+            assert [bytes(buf.byte_array) for buf in outputs] == [
+                bytes([i if i % 2 else 0]) * _SIZE for i in order
+            ]
+        finally:
+            adapter.close()
+
     def test_aligned_buffer_uses_odirect(
         self, adapter: FSL2Adapter, odirect_opens: list[str], real_odirect: None
     ) -> None:

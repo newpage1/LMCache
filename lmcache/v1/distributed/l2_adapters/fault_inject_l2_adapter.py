@@ -328,6 +328,10 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         """
         return self._inner.query_lookup_and_lock_result(task_id)
 
+    def supports_partial_lookup(self) -> bool:
+        """Return whether the wrapped adapter accepts compact lookups."""
+        return self._inner.supports_partial_lookup()
+
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Delegate the unlock to the inner adapter."""
         self._inner.submit_unlock(keys)
